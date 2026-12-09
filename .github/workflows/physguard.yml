@@ -1,0 +1,37 @@
+name: PhysGuard CI & Self-Test
+
+on:
+  pull_request:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: pytest -v
+
+  composite-action-smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run local PhysGuard Composite Action on Demo Package
+        id: physguard
+        uses: ./
+        with:
+          target_path: "examples/demo_robot_pkg"
+          with_ai: "false"
+          fail_on_blocking: "false"
+      - name: Verify Action Output & Publish Summary
+        run: |
+          test -s "${{ steps.physguard.outputs.report_markdown }}"
+          cat "${{ steps.physguard.outputs.report_markdown }}" >> "$GITHUB_STEP_SUMMARY"

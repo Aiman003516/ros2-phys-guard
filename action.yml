@@ -1,0 +1,57 @@
+name: "ROS 2 PhysGuard PR Gate"
+description: "Deterministic coordinate-frame, quaternion, and SI-unit verifier for ROS 2 & robotics codebases, with optional Gemini patch suggestions."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target_path:
+    description: "Path inside the repository to scan (defaults to '.')."
+    required: false
+    default: "."
+  with_ai:
+    description: "Enable hybrid Gemini contextual review and patch suggestions (requires gemini_api_key)."
+    required: false
+    default: "false"
+  gemini_api_key:
+    description: "Optional Gemini API key for `--with-ai`."
+    required: false
+    default: ""
+  fail_on_blocking:
+    description: "Fail the CI step if critical or high severity findings are detected."
+    required: false
+    default: "true"
+
+outputs:
+  report_markdown:
+    description: "Path to the generated Markdown Pull Request report."
+    value: ${{ steps.run-scan.outputs.report_markdown }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install ros2-phys-guard
+      shell: bash
+      run: pip install "${{ github.action_path }}"
+
+    - name: Run PhysGuard Scan
+      id: run-scan
+      shell: bash
+      env:
+        GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
+      run: |
+        REPORT_FILE="physguard_report.md"
+        echo "report_markdown=$REPORT_FILE" >> "$GITHUB_OUTPUT"
+        ARGS=("${{ inputs.target_path }}" --format markdown --out "$REPORT_FILE")
+        if [ "${{ inputs.with_ai }}" = "true" ]; then
+          ARGS+=(--with-ai)
+        fi
+        if [ "${{ inputs.fail_on_blocking }}" = "false" ]; then
+          ARGS+=(--no-fail)
+        fi
+        python -m ros2_phys_guard "${ARGS[@]}"
