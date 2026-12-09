@@ -8,7 +8,9 @@ import math
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from ros2_phys_guard.kinematic_graph import KinematicGraph
 from ros2_phys_guard.models import Category, Finding, Severity, URDFInfo
+from ros2_phys_guard.smt_prover import check_python_smt
 from ros2_phys_guard.urdf_parser import STANDARD_ROS_FRAMES
 
 _RAD_TRIG_FUNCS = frozenset({"sin", "cos", "tan"})
@@ -111,6 +113,7 @@ class _PythonPhysVisitor(ast.NodeVisitor):
         self._in_quat_euler_func = False
         self._seen_keys: Set[Tuple[str, int, str]] = set()
         self.allowed_frames = urdf.links | STANDARD_ROS_FRAMES
+        self.kinematic_graph = KinematicGraph(urdf) if (urdf.has_urdf and urdf.joints) else None
 
     def _line_snippet(self, lineno: int) -> str:
         if 1 <= lineno <= len(self.lines):
@@ -397,6 +400,21 @@ class _PythonPhysVisitor(ast.NodeVisitor):
                 )
             self._check_frame_literal(a0.value, node.lineno, "`lookup_transform` target")
             self._check_frame_literal(a1.value, node.lineno, "`lookup_transform` source")
+            if (
+                self.kinematic_graph is not None
+                and a0.value != a1.value
+                and a0.value.lstrip("/") in self.urdf.links
+                and a1.value.lstrip("/") in self.urdf.links
+                and not self.kinematic_graph.are_connected(a0.value, a1.value)
+            ):
+                self._emit(
+                    "PG006",
+                    Severity.CRITICAL,
+                    Category.KINEMATIC_GRAPH,
+                    node.lineno,
+                    f"Disconnected URDF kinematic path: `{a0.value}` and `{a1.value}` belong to separate joint components.",
+                    "Ensure a `<joint>` chain connects target and source links in your URDF/Xacro.",
+                )
         elif isinstance(a0, ast.Name) and isinstance(a1, ast.Name) and a0.id == a1.id:
             self._emit(
                 "PG003",
@@ -529,6 +547,9 @@ def check_python_file(path: Path, urdf: URDFInfo) -> List[Finding]:
         tree = ast.parse(text, filename=str(path))
     except SyntaxError:
         return []
-    visitor = _PythonPhysVisitor(str(path), text.splitlines(), urdf)
+    lines = text.splitlines()
+    visitor = _PythonPhysVisitor(str(path), lines, urdf)
     visitor.visit(tree)
-    return visitor.findings
+    findings = visitor.findings
+    findings.extend(check_python_smt(tree, str(path), lines))
+    return findings

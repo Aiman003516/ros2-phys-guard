@@ -21,6 +21,14 @@ inputs:
     description: "Fail the CI step if critical or high severity findings are detected."
     required: false
     default: "true"
+  post_pr_comment:
+    description: "Post inline PR review comments automatically on pull_request events (requires github_token)."
+    required: false
+    default: "false"
+  github_token:
+    description: "Optional GITHUB_TOKEN for posting inline PR review comments."
+    required: false
+    default: ""
 
 outputs:
   report_markdown:
@@ -44,12 +52,16 @@ runs:
       shell: bash
       env:
         GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
       run: |
         REPORT_FILE="physguard_report.md"
         echo "report_markdown=$REPORT_FILE" >> "$GITHUB_OUTPUT"
         ARGS=("${{ inputs.target_path }}" --format markdown --out "$REPORT_FILE")
         if [ "${{ inputs.with_ai }}" = "true" ]; then
           ARGS+=(--with-ai)
+        fi
+        if [ "${{ inputs.post_pr_comment }}" = "true" ]; then
+          ARGS+=(--post-pr-comment)
         fi
         if [ "${{ inputs.fail_on_blocking }}" = "false" ]; then
           ARGS+=(--no-fail)

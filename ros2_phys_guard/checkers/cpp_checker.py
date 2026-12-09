@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import List, Optional, Set, Tuple
 
+from ros2_phys_guard.kinematic_graph import KinematicGraph
 from ros2_phys_guard.models import Category, Finding, Severity, URDFInfo
 from ros2_phys_guard.urdf_parser import STANDARD_ROS_FRAMES
 
@@ -16,7 +17,7 @@ _FRAME_ASSIGN_RE = re.compile(
     r"""(?:\.|->)\s*(child_frame_id|frame_id)\s*=\s*"([^"]+)"\s*;"""
 )
 _LOOKUP_TF_RE = re.compile(
-    r"""\b(?:lookupTransform|canTransform)\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)" """
+    r'''\b(?:lookupTransform|canTransform)\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"'''
 )
 _EIGEN_QUAT_CTOR_RE = re.compile(
     r"""\bEigen::Quaternion[df]\s+\w+\s*\(\s*([^;()]+)\s*\)\s*;"""
@@ -92,6 +93,7 @@ def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
     findings: List[Finding] = []
     seen: Set[Tuple[str, int, str]] = set()
     allowed_frames = urdf.links | STANDARD_ROS_FRAMES
+    kinematic_graph = KinematicGraph(urdf) if (urdf.has_urdf and urdf.joints) else None
 
     uses_eigen_quat = "Eigen::Quaternion" in full_clean
     uses_tf2_quat = "tf2::Quaternion" in full_clean
@@ -149,6 +151,21 @@ def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
                 )
             check_frame(f_tgt, idx, "`lookupTransform` target")
             check_frame(f_src, idx, "`lookupTransform` source")
+            if (
+                kinematic_graph is not None
+                and f_tgt != f_src
+                and f_tgt.lstrip("/") in urdf.links
+                and f_src.lstrip("/") in urdf.links
+                and not kinematic_graph.are_connected(f_tgt, f_src)
+            ):
+                emit(
+                    "CPG006",
+                    Severity.CRITICAL,
+                    Category.KINEMATIC_GRAPH,
+                    idx,
+                    f"Disconnected URDF kinematic path: `{f_tgt}` and `{f_src}` belong to separate joint components.",
+                    "Connect target and source links in your URDF/Xacro joint hierarchy.",
+                )
 
         # 2) Eigen::Quaternion(w, x, y, z) vs tf2::Quaternion(x, y, z, w) order trap
         for m in _EIGEN_QUAT_CTOR_RE.finditer(line):

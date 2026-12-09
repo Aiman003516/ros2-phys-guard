@@ -22,6 +22,8 @@ class Category(str, Enum):
     QUATERNION = "quaternion"
     FRAME = "coordinate_frame"
     UNIT = "physical_unit"
+    KINEMATIC_GRAPH = "kinematic_graph"
+    CONTROL_SMT = "control_smt"
 
 
 @dataclass(frozen=True)

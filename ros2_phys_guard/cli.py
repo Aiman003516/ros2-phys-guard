@@ -16,6 +16,7 @@ from rich.table import Table
 
 from ros2_phys_guard.ai_reviewer import AIReview, DEFAULT_GEMINI_MODEL, review_findings_with_ai
 from ros2_phys_guard.models import ScanReport, Severity
+from ros2_phys_guard.pr_commenter import publish_pr_review
 from ros2_phys_guard.scanner import scan_path
 
 app = typer.Typer(
@@ -150,6 +151,9 @@ def scan(
         False, "--with-ai", help="Run optional Gemini contextual verification & diff suggestions on findings."
     ),
     ai_model: str = typer.Option(DEFAULT_GEMINI_MODEL, "--ai-model", help="Gemini model for `--with-ai`."),
+    post_pr_comment: bool = typer.Option(
+        False, "--post-pr-comment", help="Post inline GitHub PR review comments using GITHUB_TOKEN."
+    ),
 ) -> None:
     """Scan a ROS 2 repository for quaternion, coordinate-frame, and physical-unit bugs."""
     report = scan_path(path)
@@ -176,6 +180,11 @@ def scan(
         _print_terminal(report, reviews)
         if out:
             out.write_text(format_markdown_report(report, reviews), encoding="utf-8")
+
+    if post_pr_comment:
+        md_summary = format_markdown_report(report, reviews)
+        status_msg = publish_pr_review(report, reviews, md_summary)
+        console.print(f"[dim]PR comment status: {escape(status_msg)}[/dim]")
 
     if fail_on_blocking and report.blocking_count > 0:
         raise typer.Exit(code=1)

@@ -9,6 +9,7 @@ from typing import Iterable, List
 from ros2_phys_guard.checkers.cpp_checker import check_cpp_file
 from ros2_phys_guard.checkers.python_checker import check_python_file
 from ros2_phys_guard.checkers.yaml_checker import check_yaml_file
+from ros2_phys_guard.kinematic_graph import check_urdf_topology
 from ros2_phys_guard.models import Finding, ScanReport, Severity, URDFInfo
 from ros2_phys_guard.urdf_parser import parse_urdf_files
 
@@ -59,7 +60,7 @@ def scan_path(target: Path, extra_urdf_paths: List[Path] | None = None) -> ScanR
         urdf_files.extend(extra_urdf_paths)
 
     urdf_info: URDFInfo = parse_urdf_files(urdf_files)
-    findings: List[Finding] = []
+    findings: List[Finding] = list(check_urdf_topology(urdf_info))
     scanned_count = 0
 
     for p in all_files:

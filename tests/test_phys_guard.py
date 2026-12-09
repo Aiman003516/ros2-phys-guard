@@ -262,3 +262,127 @@ def test_hybrid_ai_reviewer_preserves_critical_and_formats_suggestion(tmp_path: 
     assert "math.radians(yaw_deg)" in md
 
 
+def test_urdf_kinematic_island_and_disconnected_lookup(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "urdf/robot.urdf",
+        """
+<robot name="split_bot">
+  <link name="base_link"/>
+  <link name="wheel_link"/>
+  <link name="orphan_cam_link"/>
+  <joint name="wheel_j" type="continuous">
+    <parent link="base_link"/>
+    <child link="wheel_link"/>
+  </joint>
+</robot>
+""",
+    )
+    _write(
+        tmp_path,
+        "node.py",
+        """
+def read_tf(tf_buf):
+    ok = tf_buf.lookup_transform("base_link", "wheel_link")
+    broken = tf_buf.lookup_transform("base_link", "orphan_cam_link")
+    return ok, broken
+""",
+    )
+    _write(
+        tmp_path,
+        "src/node.cpp",
+        """
+void read_tf_cpp() {
+    auto tf = buf.lookupTransform("base_link", "orphan_cam_link");
+}
+""",
+    )
+    report = scan_path(tmp_path)
+    rules = [f.rule_id for f in report.findings]
+    assert "UG001" in rules
+    assert "PG006" in rules
+    assert "CPG006" in rules
+    assert len(report.findings) == 3
+
+
+def test_z3_smt_proves_dt_division_and_safe_guards(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "pid.py",
+        """
+def pid_buggy(err, prev_err, now, last_t, kd):
+    dt = now - last_t
+    d_err = (err - prev_err) / dt
+    return kd * d_err
+
+def pid_guarded_early_return(err, prev_err, now, last_t, kd):
+    dt = now - last_t
+    if dt <= 0.0:
+        return 0.0
+    d_err = (err - prev_err) / dt
+    return kd * d_err
+
+def pid_guarded_max(err, prev_err, now, last_t, kd):
+    dt = max(now - last_t, 1e-6)
+    return kd * (err - prev_err) / dt
+
+def pid_guarded_ternary(err, prev_err, dt):
+    return (err - prev_err) / dt if dt > 0.0 else 0.0
+""",
+    )
+    report = scan_path(tmp_path)
+    assert len(report.findings) == 1
+    assert report.findings[0].rule_id == "PG007"
+    assert report.findings[0].line == 4
+    assert "counterexample" in report.findings[0].message
+
+
+def test_pr_commenter_inline_and_fallback(tmp_path: Path) -> None:
+    from ros2_phys_guard.ai_reviewer import AIReview
+    from ros2_phys_guard.pr_commenter import publish_pr_review
+
+    _write(tmp_path, "ctrl.py", "import math\nx = math.sin(yaw_deg)\n")
+    report = scan_path(tmp_path)
+    reviews = {
+        0: AIReview(
+            is_true_positive=True,
+            explanation="Convert degrees to radians.",
+            fixed_code="x = math.sin(math.radians(yaw_deg))",
+            model="gemini-3.5-flash-lite",
+        )
+    }
+    calls = []
+
+    def mock_post_ok(url: str, headers: dict, payload: dict):
+        calls.append((url, payload))
+        return 200, "{}"
+
+    res = publish_pr_review(
+        report,
+        reviews,
+        "summary",
+        token="tok",
+        pr_context=("Aiman003516/demo", 7, "abc123", str(tmp_path)),
+        post_fn=mock_post_ok,
+    )
+    assert res == "inline_review_posted (1 comments)"
+    assert calls[0][1]["comments"][0]["path"] == "ctrl.py"
+    assert "```suggestion" in calls[0][1]["comments"][0]["body"]
+
+    # When inline review returns 422 (outside diff hunk), fallback to summary comment
+    def mock_post_fallback(url: str, headers: dict, payload: dict):
+        if "/reviews" in url:
+            return 422, "outside diff"
+        return 201, "{}"
+
+    res2 = publish_pr_review(
+        report,
+        reviews,
+        "summary",
+        token="tok",
+        pr_context=("Aiman003516/demo", 7, "abc123", str(tmp_path)),
+        post_fn=mock_post_fallback,
+    )
+    assert res2 == "summary_comment_posted"
+
+
