@@ -35,3 +35,33 @@ jobs:
         run: |
           test -s "${{ steps.physguard.outputs.report_markdown }}"
           cat "${{ steps.physguard.outputs.report_markdown }}" >> "$GITHUB_STEP_SUMMARY"
+
+  hybrid-ai-smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check AI Secret Availability
+        id: check-ai
+        shell: bash
+        env:
+          KEY_CHECK: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "$KEY_CHECK" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run Hybrid AI Composite Action Smoke Test
+        if: steps.check-ai.outputs.enabled == 'true'
+        id: physguard-ai
+        uses: ./
+        with:
+          target_path: "examples/demo_robot_pkg"
+          with_ai: "true"
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          fail_on_blocking: "false"
+      - name: Verify Hybrid AI Patch Suggestions
+        if: steps.check-ai.outputs.enabled == 'true'
+        run: |
+          grep -q "Hybrid AI Review" "${{ steps.physguard-ai.outputs.report_markdown }}"
+          cat "${{ steps.physguard-ai.outputs.report_markdown }}" >> "$GITHUB_STEP_SUMMARY"
