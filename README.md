@@ -16,6 +16,10 @@ Deterministic **physical-semantics, coordinate-frame, quaternion, and SI-unit PR
 | `PG007` | Z3 SMT Control Prover | Path-sensitive Z3 mathematical proof catching reachable division by zero (`dt == 0`, `norm == 0`) with concrete counterexamples |
 | `YPG003` / `YPG004` | YAML Config Sanity | Missing URDF frame names in ROS 2 parameter YAMLs, plus degree-sized numbers (`|val| > 2*pi`) stored in `*_rad` keys |
 
+## License & Commercial Core
+- **This public wedge (`ros2-phys-guard`):** Licensed under **BSL 1.1** (`LICENSE`) — free for internal robotics CI/CD, research, and personal projects; third-party SaaS hosting or commercial resale requires a commercial license.
+- **Enterprise & Pre-Release Compliance (`physguard-pro`):** Multi-node `Launch/YAML/DDS QoS` contracts, signed **EU CRA / ISO 10218:2025 / ISO 13482** pre-release evidence bundles, and air-gapped Docker appliances are offered commercially.
+
 ## Quick Usage
 ```bash
 # Run deterministic scan with Rich terminal table (exits 1 on critical/high findings)
