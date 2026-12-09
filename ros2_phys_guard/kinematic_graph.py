@@ -79,6 +79,9 @@ def check_urdf_topology(urdf: URDFInfo) -> List[Finding]:
     findings: List[Finding] = []
     target_file = urdf.source_files[0]
     for island in comps[1:]:
+        # Skip islands composed solely of <xacro:macro> parameterized subtrees mounted at runtime
+        if set(island).issubset(urdf.macro_parameterized_links):
+            continue
         sample = ", ".join(island[:4])
         findings.append(
             Finding(

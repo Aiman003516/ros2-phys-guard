@@ -386,3 +386,28 @@ def test_pr_commenter_inline_and_fallback(tmp_path: Path) -> None:
     assert res2 == "summary_comment_posted"
 
 
+def test_cpp_multiline_clamp_and_test_file_skip(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/traversability.cpp",
+        """
+#include <algorithm>
+#include <cmath>
+void safe_slope(double dot_val, double norm_len) {
+    float cos_angle = std::clamp(
+        dot_val / norm_len,
+        -1.0f, 1.0f);
+    float slope = acos(cos_angle) * 57.295779513;
+}
+""",
+    )
+    _write(
+        tmp_path,
+        "test/integration_test_bad_quat.py",
+        "from geometry_msgs.msg import Quaternion\nq = Quaternion(x=0.0, y=0.0, z=0.0, w=0.0)\n",
+    )
+    report = scan_path(tmp_path)
+    assert len(report.findings) == 0
+
+
+

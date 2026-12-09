@@ -66,6 +66,8 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
                             child = elem.attrib.get("link", "")
                     p_clean = _strip_prefix(parent) if parent else ""
                     c_clean = _strip_prefix(child) if child else ""
+                    if parent and not p_clean and c_clean:
+                        info.macro_parameterized_links.add(c_clean)
                     if p_clean and "$(" not in p_clean:
                         info.links.add(p_clean)
                     if c_clean and "$(" not in c_clean:
@@ -89,5 +91,22 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
                 cleaned = _strip_prefix(match.group(1))
                 if cleaned and "$(" not in cleaned:
                     info.links.add(cleaned)
+
+        # Track links declared inside `<xacro:macro>` blocks so parameterized mounts don't trigger orphan errors
+        if "<xacro:macro" in text.lower():
+            try:
+                root_m = ET.fromstring(text)
+                for elem in root_m.iter():
+                    if elem.tag.endswith("macro"):
+                        for sub in elem.iter():
+                            if sub.tag.endswith("link"):
+                                lname = _strip_prefix(sub.attrib.get("name", ""))
+                                if lname:
+                                    info.macro_parameterized_links.add(lname)
+            except ET.ParseError:
+                for match in _LINK_TAG_RE.finditer(text):
+                    lname = _strip_prefix(match.group(1))
+                    if lname:
+                        info.macro_parameterized_links.add(lname)
 
     return info

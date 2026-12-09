@@ -41,20 +41,39 @@ _SEVERITY_RANK = {
 }
 
 
-def _iter_files(root: Path) -> Iterable[Path]:
-    """Yield source and URDF files under root while pruning build/cache directories."""
+def _is_test_file(path: Path) -> bool:
+    """Return True if path lives in a test directory or is an automated test file."""
+    lower_parts = {p.lower() for p in path.parts}
+    if lower_parts & {"test", "tests", "testing"}:
+        return True
+    stem = path.stem.lower()
+    return stem.startswith(("test_", "integration_test_")) or stem.endswith("_test")
+
+
+def _iter_files(root: Path, include_tests: bool = False) -> Iterable[Path]:
+    """Yield source and URDF files under root while pruning build/cache (and optional test) paths."""
     if root.is_file():
         yield root
         return
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _SKIP_DIRS and (include_tests or d.lower() not in {"test", "tests", "testing"})
+        ]
         for fname in filenames:
-            yield Path(dirpath) / fname
+            p = Path(dirpath) / fname
+            if not include_tests and _is_test_file(p):
+                continue
+            yield p
 
 
-def scan_path(target: Path, extra_urdf_paths: List[Path] | None = None) -> ScanReport:
+def scan_path(
+    target: Path,
+    extra_urdf_paths: List[Path] | None = None,
+    include_tests: bool = False,
+) -> ScanReport:
     """Scan a ROS 2 repository or file and return deterministic physical-semantics findings."""
-    all_files = list(_iter_files(target))
+    all_files = list(_iter_files(target, include_tests=include_tests))
     urdf_files = [p for p in all_files if p.suffix.lower() in _URDF_EXTS]
     if extra_urdf_paths:
         urdf_files.extend(extra_urdf_paths)

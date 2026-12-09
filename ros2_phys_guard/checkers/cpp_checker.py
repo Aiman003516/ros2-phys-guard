@@ -251,11 +251,13 @@ def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
         # 4) Numerical safety: unclamped std::asin / std::acos on quaternion/euler expression
         for m in _CPP_ARC_RE.finditer(line):
             fn_name, arg_str = m.group(1), m.group(2)
-            arg_l = arg_str.lower()
-            nearby = "\n".join(clean_lines[max(0, idx - 6):idx])
+            arg_clean = arg_str.strip()
+            arg_l = arg_clean.lower()
+            nearby = "\n".join(clean_lines[max(0, idx - 8):idx])
             has_clamp = bool(
-                re.search(r"""(?:std::)?(?:clamp|min|max|fmin|fmax)\s*\(""", arg_str)
-                or re.search(rf"""(?:std::)?(?:clamp|min|max|fmin|fmax)\s*\([^;]*\b{re.escape(arg_str.strip())}\b""", nearby)
+                re.search(r"""(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\s*\(""", arg_clean)
+                or re.search(rf"""\b{re.escape(arg_clean)}\s*=\s*(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\b""", nearby)
+                or re.search(rf"""(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\s*\([^;]*\b{re.escape(arg_clean)}\b""", nearby)
             )
             if not has_clamp and any(tok in arg_l or tok in nearby.lower() for tok in ("sinp", "cosp", "quat", "euler", ".w", ".x", ".y", ".z")):
                 emit(

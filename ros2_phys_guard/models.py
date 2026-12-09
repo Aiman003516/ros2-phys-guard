@@ -48,6 +48,7 @@ class URDFInfo:
     links: Set[str] = field(default_factory=set)
     joints: List[Tuple[str, str, str]] = field(default_factory=list)  # (name, parent, child)
     source_files: List[str] = field(default_factory=list)
+    macro_parameterized_links: Set[str] = field(default_factory=set)
 
     @property
     def has_urdf(self) -> bool:
