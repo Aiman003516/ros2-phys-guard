@@ -88,9 +88,11 @@ def check_yaml_file(path: Path, urdf: URDFInfo) -> List[Finding]:
                             )
                         )
 
-            # 2) Radian bound sanity check: *_rad with |val| > 2*pi + eps likely holds degrees!
+            # 2) Radian bound sanity check: flag single-turn orientation/yaw keys storing degrees (> 2*pi), allowing multi-turn joints up to +/-8*pi
+            is_multi_turn_joint_key = any(t in key_path.lower() for t in ("joint", "limit", "upper", "lower", "wheel"))
+            max_rad_bound = (8.0 * math.pi + 0.1) if is_multi_turn_joint_key else (2.0 * math.pi + 0.05)
             if (leaf_l.endswith("_rad") or leaf_l.endswith("_radians")) and isinstance(val, (int, float)) and not isinstance(val, bool):
-                if abs(float(val)) > (2.0 * math.pi + 0.05):
+                if abs(float(val)) > max_rad_bound:
                     findings.append(
                         Finding(
                             rule_id="YPG004",

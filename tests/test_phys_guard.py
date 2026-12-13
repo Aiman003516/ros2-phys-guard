@@ -410,4 +410,75 @@ void safe_slope(double dot_val, double norm_len) {
     assert len(report.findings) == 0
 
 
+def test_false_positive_hardening_across_smt_python_cpp_urdf_yaml(tmp_path: Path) -> None:
+    """Verify SSA if-reassignment, AnnAssign, scalar_first=True, nested C++ parens, brace init, and multi-URDF repos."""
+    _write(
+        tmp_path,
+        "urdf/burger.urdf",
+        '<robot name="burger"><link name="base_link"/><link name="wheel_l"/><link name="wheel_r"/>'
+        '<joint name="jl" type="continuous"><parent link="base_link"/><child link="wheel_l"/></joint>'
+        '<joint name="jr" type="continuous"><parent link="base_link"/><child link="wheel_r"/></joint></robot>',
+    )
+    _write(
+        tmp_path,
+        "urdf/waffle.urdf",
+        '<robot name="waffle"><link name="w_base"/><link name="w_l"/><link name="w_r"/>'
+        '<joint name="wl" type="continuous"><parent link="w_base"/><child link="w_l"/></joint>'
+        '<joint name="wr" type="continuous"><parent link="w_base"/><child link="w_r"/></joint></robot>',
+    )
+    _write(
+        tmp_path,
+        "config/joints.yaml",
+        "arm_controller:\n  ros__parameters:\n    joint_upper_limit_rad: 12.566\n",
+    )
+    _write(
+        tmp_path,
+        "safe_node.py",
+        """
+import math
+from scipy.spatial.transform import Rotation
+
+def step_ctrl(raw_dt, dt, sinp, w, x, y, z):
+    if dt <= 0.0:
+        dt = 1e-6
+    vel = 1.0 / dt
+    safe_dt: float = max(raw_dt, 1e-6)
+    acc = 1.0 / safe_dt
+    r = Rotation.from_quat([w, x, y, z], scalar_first=True)
+    arr = [max, idx, yaw, new]
+    if abs(sinp) >= 1.0:
+        pitch = math.copysign(math.pi / 2, sinp)
+    else:
+        pitch = math.asin(sinp)
+    return vel, acc, r, arr, pitch
+""",
+    )
+    _write(
+        tmp_path,
+        "src/safe_and_brace.cpp",
+        """
+#include <cmath>
+#include <Eigen/Geometry>
+#include <tf2/LinearMath/Quaternion.h>
+
+void safe_cpp(double yaw_deg, double sinp, Eigen::Quaterniond eq) {
+    double s = std::sin((yaw_deg) * M_PI / 180.0);
+    auto c = eq.coeffs();
+    double pitch = 0.0;
+    if (std::abs(sinp) >= 1.0) {
+        pitch = std::copysign(M_PI / 2, sinp);
+    } else {
+        pitch = std::asin(sinp);
+    }
+}
+
+void broken_brace(double x, double y, double z, double w) {
+    Eigen::Quaterniond q{x, y, z, w};
+}
+""",
+    )
+    report = scan_path(tmp_path)
+    # ONLY broken_brace CPG001 should fire; zero false positives across all guarded/multi-model patterns
+    assert len(report.findings) == 1
+    assert report.findings[0].rule_id == "CPG001"
 

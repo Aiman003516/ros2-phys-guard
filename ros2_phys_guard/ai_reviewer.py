@@ -88,12 +88,14 @@ def _default_gemini_caller(model_name: str, prompt: str) -> str:
 
     clean_model = model_name.removeprefix("models/")
     url = f"{_GEMINI_API_BASE}/{clean_model}:generateContent"
+    gen_cfg: Dict[str, object] = {
+        "responseMimeType": "application/json",
+    }
+    if "lite" not in clean_model.lower():
+        gen_cfg["temperature"] = 0.1
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.1,
-        },
+        "generationConfig": gen_cfg,
     }
     headers = {
         "Content-Type": "application/json",

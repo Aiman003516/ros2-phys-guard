@@ -62,6 +62,12 @@ def _attr_chain(node: ast.AST) -> List[str]:
     return list(reversed(parts))
 
 
+def _is_quat_component(tok: str, axis: str) -> bool:
+    """Match axis token (`x`, `qx`, `q_x`, `quat_x`) without triggering on `max`, `idx`, `yaw`, `raw`, `new`."""
+    t = tok.lower().strip()
+    return t in (axis, f"q{axis}") or t.endswith(f"_{axis}")
+
+
 def _unit_of_name(name: str) -> Optional[str]:
     """Infer explicit physical unit suffix from a variable or attribute identifier."""
     lower = name.lower()
@@ -192,6 +198,25 @@ class _PythonPhysVisitor(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._check_partial_orientation_writes(node)  # type: ignore[arg-type]
         self.generic_visit(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        # Recognize `if abs(sinp) >= 1: ... else: math.asin(sinp)` domain guards
+        test_src = ast.unparse(node.test).lower()
+        guarded_name: Optional[str] = None
+        if any(k in test_src for k in ("abs(", "fabs(", ">= 1", "> 1", "<= -1", "< -1")):
+            for sub in ast.walk(node.test):
+                if isinstance(sub, ast.Name) and sub.id.lower() in ("sinp", "cosp", "val", "pitch_sin"):
+                    guarded_name = sub.id
+                    break
+        self.visit(node.test)
+        for s in node.body:
+            self.visit(s)
+        prev = set(self._clamped_vars)
+        if guarded_name and node.orelse:
+            self._clamped_vars.add(guarded_name)
+        for s in node.orelse:
+            self.visit(s)
+        self._clamped_vars = prev
 
     def _check_partial_orientation_writes(self, func_node: ast.FunctionDef) -> None:
         """Detect setting orientation.{x,y,z} on a ROS msg without setting .w or normalizing."""
@@ -453,7 +478,7 @@ class _PythonPhysVisitor(ast.NodeVisitor):
                     elif isinstance(el, ast.Name):
                         names.append(el.id.lower())
                 if len(names) == 4 and (
-                    (names[0].endswith("x") and names[3].endswith("w"))
+                    (_is_quat_component(names[0], "x") and _is_quat_component(names[3], "w"))
                     or names == ["x", "y", "z", "w"]
                     or names == ["qx", "qy", "qz", "qw"]
                 ):
@@ -467,8 +492,12 @@ class _PythonPhysVisitor(ast.NodeVisitor):
                     )
 
     def _check_quaternion_call(self, node: ast.Call, full_name: str, short_name: str) -> None:
-        # Check [w, x, y, z] passed into scipy Rotation.from_quat (expects [x, y, z, w])
-        if full_name.endswith("from_quat") and node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
+        # Check [w, x, y, z] passed into scipy Rotation.from_quat (respect scalar_first=True!)
+        has_scalar_first_true = any(
+            kw.arg == "scalar_first" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in node.keywords
+        )
+        if not has_scalar_first_true and full_name.endswith("from_quat") and node.args and isinstance(node.args[0], (ast.List, ast.Tuple)):
             elts = node.args[0].elts
             if len(elts) == 4:
                 names = []
@@ -478,7 +507,7 @@ class _PythonPhysVisitor(ast.NodeVisitor):
                     elif isinstance(el, ast.Name):
                         names.append(el.id.lower())
                 if len(names) == 4 and (
-                    (names[0].endswith("w") and names[3].endswith("z"))
+                    (_is_quat_component(names[0], "w") and _is_quat_component(names[3], "z"))
                     or names == ["w", "x", "y", "z"]
                     or names == ["qw", "qx", "qy", "qz"]
                 ):

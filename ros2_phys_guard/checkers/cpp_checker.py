@@ -1,4 +1,4 @@
-"""C++ structural checker for ROS 2 Eigen/tf2 quaternions, frames, and physical units."""
+"""C++ AST checker using tree-sitter-cpp for ROS 2 Eigen/tf2 quaternions, frames, and physical units."""
 
 from __future__ import annotations
 
@@ -6,97 +6,85 @@ import difflib
 import math
 import re
 from pathlib import Path
-from typing import List, Optional, Set, Tuple
+from typing import Iterable, List, Optional, Set, Tuple
+
+import tree_sitter_cpp
+from tree_sitter import Language, Node, Parser
 
 from ros2_phys_guard.kinematic_graph import KinematicGraph
 from ros2_phys_guard.models import Category, Finding, Severity, URDFInfo
 from ros2_phys_guard.urdf_parser import STANDARD_ROS_FRAMES
 
-# Structural patterns scoped cleanly to C++ robotics code
-_FRAME_ASSIGN_RE = re.compile(
-    r"""(?:\.|->)\s*(child_frame_id|frame_id)\s*=\s*"([^"]+)"\s*;"""
-)
-_LOOKUP_TF_RE = re.compile(
-    r'''\b(?:lookupTransform|canTransform)\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"'''
-)
-_EIGEN_QUAT_CTOR_RE = re.compile(
-    r"""\bEigen::Quaternion[df]\s+\w+\s*\(\s*([^;()]+)\s*\)\s*;"""
-)
-_TF2_QUAT_CTOR_RE = re.compile(
-    r"""\btf2::Quaternion\s+\w+\s*\(\s*([^;()]+)\s*\)\s*;"""
-)
-_CPP_TRIG_RE = re.compile(
-    r"""\b(?:std::)?(sin|cos|tan|setRPY)\s*\(\s*([^)]+)\)"""
-)
-_CPP_ARC_RE = re.compile(
-    r"""\b(?:std::)?(asin|acos)\s*\(\s*([^)]+)\)"""
-)
-_DEG_VAR_RE = re.compile(r"""\b([A-Za-z_]\w*_(?:deg|degrees))\b""")
-_CONV_GUARD_RE = re.compile(r"""(?:from_degrees|deg2rad|M_PI\s*/\s*180|180(?:\.0)?\s*/\s*M_PI|0\.01745)""")
+_CPP_LANGUAGE = Language(tree_sitter_cpp.language())
+_DEG_VAR_RE = re.compile(r"\b([A-Za-z_]\w*_(?:deg|degrees))\b")
+_CONV_GUARD_RE = re.compile(r"(?:from_degrees|deg2rad|M_PI\s*/\s*180|180(?:\.0)?\s*/\s*M_PI|0\.01745)")
+_CLAMP_CALL_RE = re.compile(r"\b(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\s*\(")
 
 
-def _strip_cpp_comments(lines: List[str]) -> List[str]:
-    """Strip single-line `//` and block `/* ... */` comments while preserving exact line numbers."""
-    out: List[str] = []
-    in_block = False
-    for line in lines:
-        res: List[str] = []
-        i = 0
-        n = len(line)
-        in_str = False
-        while i < n:
-            ch = line[i]
-            nxt = line[i + 1] if i + 1 < n else ""
-            if in_block:
-                if ch == "*" and nxt == "/":
-                    in_block = False
-                    i += 2
-                    continue
-                i += 1
-                continue
-            if ch == '"' and (i == 0 or line[i - 1] != "\\"):
-                in_str = not in_str
-                res.append(ch)
-                i += 1
-                continue
-            if not in_str and ch == "/" and nxt == "/":
-                break
-            if not in_str and ch == "/" and nxt == "*":
-                in_block = True
-                i += 2
-                continue
-            res.append(ch)
-            i += 1
-        out.append("".join(res))
-    return out
+def _walk_ts(root: Node) -> Iterable[Node]:
+    stack: List[Node] = [root]
+    while stack:
+        cur = stack.pop()
+        yield cur
+        for ch in reversed(cur.children):
+            stack.append(ch)
 
 
-def _parse_float_list(args_str: str) -> Optional[List[float]]:
-    parts = [p.strip().rstrip("fF") for p in args_str.split(",")]
-    if len(parts) != 4:
+def _node_text(node: Optional[Node], src_bytes: bytes) -> str:
+    if node is None:
+        return ""
+    return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _leaf_ident(expr_txt: str) -> str:
+    clean = expr_txt.strip().lower()
+    clean = clean.split(".")[-1].split("->")[-1].strip()
+    return clean
+
+
+def _is_quat_axis(tok: str, axis: str) -> bool:
+    t = tok.lower().strip()
+    return t in (axis, f"q{axis}") or t.endswith(f"_{axis}")
+
+
+def _parse_float_parts(args_list: List[str]) -> Optional[List[float]]:
+    if len(args_list) != 4:
         return None
     try:
-        return [float(p) for p in parts]
+        return [float(p.strip().rstrip("fFlL")) for p in args_list]
     except ValueError:
         return None
 
 
+def _strip_quotes(raw: str) -> Optional[str]:
+    s = raw.strip()
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        return s[1:-1]
+    return None
+
+
+def _split_top_args(raw_list_node: Optional[Node], src_bytes: bytes) -> List[str]:
+    if raw_list_node is None:
+        return []
+    return [_node_text(ch, src_bytes).strip() for ch in raw_list_node.children if ch.is_named]
+
+
 def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
-    """Run deterministic structural checks on a C++ ROS 2 source or header file."""
+    """Run deterministic tree-sitter-cpp checks on a ROS 2 C++ source or header file."""
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
 
-    clean_lines = _strip_cpp_comments(raw_lines)
-    full_clean = "\n".join(clean_lines)
+    raw_lines = raw_text.splitlines()
+    src_bytes = raw_text.encode("utf-8", errors="replace")
+    parser = Parser(_CPP_LANGUAGE)
+    tree = parser.parse(src_bytes)
+
     findings: List[Finding] = []
     seen: Set[Tuple[str, int, str]] = set()
     allowed_frames = urdf.links | STANDARD_ROS_FRAMES
     kinematic_graph = KinematicGraph(urdf) if (urdf.has_urdf and urdf.joints) else None
-
-    uses_eigen_quat = "Eigen::Quaternion" in full_clean
-    uses_tf2_quat = "tf2::Quaternion" in full_clean
 
     def emit(rule_id: str, sev: Severity, cat: Category, lineno: int, msg: str, sug: str) -> None:
         key = (rule_id, lineno, msg)
@@ -133,140 +121,187 @@ def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
             "Align frame_id with the URDF `<link name=...>` definition.",
         )
 
-    for idx, line in enumerate(clean_lines, start=1):
-        # 1) Frame checks
-        for m in _FRAME_ASSIGN_RE.finditer(line):
-            check_frame(m.group(2), idx, f"`.{m.group(1)}`")
-
-        for m in _LOOKUP_TF_RE.finditer(line):
-            f_tgt, f_src = m.group(1), m.group(2)
-            if f_tgt == f_src:
+    def check_quat_args(is_eigen: bool, args: List[str], lineno: int) -> None:
+        if len(args) != 4:
+            return
+        lower = [_leaf_ident(a) for a in args]
+        if is_eigen:
+            if (_is_quat_axis(lower[0], "x") and _is_quat_axis(lower[3], "w")) or lower == ["x", "y", "z", "w"]:
                 emit(
-                    "CPG003",
-                    Severity.MEDIUM,
-                    Category.FRAME,
-                    idx,
-                    f"Self-transform lookup between identical frames (`{f_tgt}` -> `{f_src}`).",
-                    "Check target_frame and source_frame arguments.",
-                )
-            check_frame(f_tgt, idx, "`lookupTransform` target")
-            check_frame(f_src, idx, "`lookupTransform` source")
-            if (
-                kinematic_graph is not None
-                and f_tgt != f_src
-                and f_tgt.lstrip("/") in urdf.links
-                and f_src.lstrip("/") in urdf.links
-                and not kinematic_graph.are_connected(f_tgt, f_src)
-            ):
-                emit(
-                    "CPG006",
+                    "CPG001",
                     Severity.CRITICAL,
-                    Category.KINEMATIC_GRAPH,
-                    idx,
-                    f"Disconnected URDF kinematic path: `{f_tgt}` and `{f_src}` belong to separate joint components.",
-                    "Connect target and source links in your URDF/Xacro joint hierarchy.",
+                    Category.QUATERNION,
+                    lineno,
+                    "`Eigen::Quaternion` constructor takes `(w, x, y, z)` (w FIRST), but arguments are ordered `(x, y, z, w)`!",
+                    "Reorder constructor arguments to `Eigen::Quaterniond(w, x, y, z)`.",
                 )
-
-        # 2) Eigen::Quaternion(w, x, y, z) vs tf2::Quaternion(x, y, z, w) order trap
-        for m in _EIGEN_QUAT_CTOR_RE.finditer(line):
-            args_str = m.group(1)
-            parts = [p.strip() for p in args_str.split(",")]
-            if len(parts) == 4:
-                lower = [p.lower().split(".")[-1].split("->")[-1] for p in parts]
-                if (lower[0].endswith("x") and lower[3].endswith("w")) or lower == ["x", "y", "z", "w"]:
-                    emit(
-                        "CPG001",
-                        Severity.CRITICAL,
-                        Category.QUATERNION,
-                        idx,
-                        "`Eigen::Quaternion` constructor takes `(w, x, y, z)` (w FIRST), but arguments are ordered `(x, y, z, w)`!",
-                        "Reorder constructor arguments to `Eigen::Quaterniond(w, x, y, z)`.",
-                    )
-                nums = _parse_float_list(args_str)
-                if nums is not None:
-                    norm = math.sqrt(sum(v * v for v in nums))
-                    if norm < 1e-9 or abs(norm - 1.0) > 1e-3:
-                        emit(
-                            "CPG002",
-                            Severity.HIGH,
-                            Category.QUATERNION,
-                            idx,
-                            f"`Eigen::Quaternion` literal {nums} has non-unit norm ({norm:.4f}).",
-                            "Call `.normalize()` on the Eigen quaternion before converting to rotation/ROS msg.",
-                        )
-
-        for m in _TF2_QUAT_CTOR_RE.finditer(line):
-            args_str = m.group(1)
-            parts = [p.strip() for p in args_str.split(",")]
-            if len(parts) == 4:
-                lower = [p.lower().split(".")[-1].split("->")[-1] for p in parts]
-                if (lower[0].endswith("w") and lower[3].endswith("z")) or lower == ["w", "x", "y", "z"]:
-                    emit(
-                        "CPG001",
-                        Severity.CRITICAL,
-                        Category.QUATERNION,
-                        idx,
-                        "`tf2::Quaternion` constructor takes `(x, y, z, w)` (w LAST), but arguments appear ordered `(w, x, y, z)`!",
-                        "Reorder constructor arguments to `tf2::Quaternion(x, y, z, w)`.",
-                    )
-                nums = _parse_float_list(args_str)
-                if nums is not None:
-                    norm = math.sqrt(sum(v * v for v in nums))
-                    if norm < 1e-9 or abs(norm - 1.0) > 1e-3:
-                        emit(
-                            "CPG002",
-                            Severity.HIGH,
-                            Category.QUATERNION,
-                            idx,
-                            f"`tf2::Quaternion` literal {nums} has non-unit norm ({norm:.4f}).",
-                            "Call `.normalize()` on the `tf2::Quaternion`.",
-                        )
-
-        # Eigen .coeffs() trap when both Eigen and tf2 appear
-        if uses_eigen_quat and uses_tf2_quat and ".coeffs()" in line:
-            emit(
-                "CPG001",
-                Severity.MEDIUM,
-                Category.QUATERNION,
-                idx,
-                "Both `Eigen::Quaternion` and `tf2::Quaternion` are used with `.coeffs()`: note Eigen ctor is `(w,x,y,z)` while `.coeffs()` returns `(x,y,z,w)`.",
-                "Verify component indices `[0..3]` carefully (`coeffs()(3)` is `w`).",
-            )
-
-        # 3) Unit check: deg variables in trig or setRPY without conversion
-        for m in _CPP_TRIG_RE.finditer(line):
-            fn_name, arg_str = m.group(1), m.group(2)
-            if not _CONV_GUARD_RE.search(arg_str):
-                deg_match = _DEG_VAR_RE.search(arg_str)
-                if deg_match:
-                    emit(
-                        "CPG004",
-                        Severity.CRITICAL,
-                        Category.UNIT,
-                        idx,
-                        f"Degree variable `{deg_match.group(1)}` passed to radian function `{fn_name}(...)` without conversion.",
-                        f"Convert via `angles::from_degrees({deg_match.group(1)})` or `* M_PI / 180.0`.",
-                    )
-
-        # 4) Numerical safety: unclamped std::asin / std::acos on quaternion/euler expression
-        for m in _CPP_ARC_RE.finditer(line):
-            fn_name, arg_str = m.group(1), m.group(2)
-            arg_clean = arg_str.strip()
-            arg_l = arg_clean.lower()
-            nearby = "\n".join(clean_lines[max(0, idx - 8):idx])
-            has_clamp = bool(
-                re.search(r"""(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\s*\(""", arg_clean)
-                or re.search(rf"""\b{re.escape(arg_clean)}\s*=\s*(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\b""", nearby)
-                or re.search(rf"""(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\s*\([^;]*\b{re.escape(arg_clean)}\b""", nearby)
-            )
-            if not has_clamp and any(tok in arg_l or tok in nearby.lower() for tok in ("sinp", "cosp", "quat", "euler", ".w", ".x", ".y", ".z")):
+        else:
+            if (_is_quat_axis(lower[0], "w") and _is_quat_axis(lower[3], "z")) or lower == ["w", "x", "y", "z"]:
                 emit(
-                    "CPG005",
+                    "CPG001",
+                    Severity.CRITICAL,
+                    Category.QUATERNION,
+                    lineno,
+                    "`tf2::Quaternion` constructor takes `(x, y, z, w)` (w LAST), but arguments appear ordered `(w, x, y, z)`!",
+                    "Reorder constructor arguments to `tf2::Quaternion(x, y, z, w)`.",
+                )
+        nums = _parse_float_parts(args)
+        if nums is not None:
+            norm = math.sqrt(sum(v * v for v in nums))
+            if norm < 1e-9 or abs(norm - 1.0) > 1e-3:
+                lib = "Eigen::Quaternion" if is_eigen else "tf2::Quaternion"
+                fix = "Call `.normalize()` on the Eigen quaternion before converting to rotation/ROS msg." if is_eigen else "Call `.normalize()` on the `tf2::Quaternion`."
+                emit(
+                    "CPG002",
                     Severity.HIGH,
                     Category.QUATERNION,
-                    idx,
-                    f"Unclamped `{fn_name}({arg_str.strip()})` in quaternion/Euler math can yield NaN on floating-point overshoot beyond [-1, 1].",
-                    f"Clamp input via `std::clamp({arg_str.strip()}, -1.0, 1.0)` before calling `{fn_name}`.",
+                    lineno,
+                    f"`{lib}` literal {nums} has non-unit norm ({norm:.4f}).",
+                    fix,
                 )
+
+    for node in _walk_ts(tree.root_node):
+        # 1) Frame assignments: msg.header.frame_id = "..."
+        if node.type == "assignment_expression":
+            left = _node_text(node.child_by_field_name("left"), src_bytes)
+            right = _strip_quotes(_node_text(node.child_by_field_name("right"), src_bytes))
+            m_fld = re.search(r"(?:\.|->)\s*(child_frame_id|frame_id)$", left.strip())
+            if m_fld and right is not None:
+                check_frame(right, node.start_point[0] + 1, f"`.{m_fld.group(1)}`")
+
+        # 2) Quaternion declarations: Eigen::Quaterniond q(x, y, z, w); OR q{x, y, z, w};
+        elif node.type == "declaration":
+            type_txt = _node_text(node.child_by_field_name("type"), src_bytes)
+            is_eigen = bool(re.search(r"\bEigen::Quaternion", type_txt))
+            is_tf2 = bool(re.search(r"\btf2::Quaternion\b", type_txt))
+            if is_eigen or is_tf2:
+                for sub in node.children:
+                    if sub.type == "init_declarator":
+                        arg_holder = None
+                        for ch in sub.children:
+                            if ch.type in ("argument_list", "initializer_list"):
+                                arg_holder = ch
+                                break
+                        if arg_holder is not None:
+                            check_quat_args(is_eigen, _split_top_args(arg_holder, src_bytes), node.start_point[0] + 1)
+                    elif sub.type == "function_declarator":
+                        # C++ Most Vexing Parse in tree-sitter-cpp when ctor args are identifiers: `q(x, y, z, w);`
+                        plist = None
+                        for ch in sub.children:
+                            if ch.type == "parameter_list":
+                                plist = ch
+                                break
+                        if plist is not None:
+                            check_quat_args(is_eigen, _split_top_args(plist, src_bytes), node.start_point[0] + 1)
+
+        # 3) Function / method calls: lookupTransform, sin/cos/tan/setRPY, asin/acos, temporary Quaternion(...)
+        elif node.type == "call_expression":
+            fn_txt = _node_text(node.child_by_field_name("function"), src_bytes).strip()
+            fn_leaf = fn_txt.split("::")[-1].split("->")[-1].split(".")[-1]
+            arg_list = None
+            for ch in node.children:
+                if ch.type == "argument_list":
+                    arg_list = ch
+                    break
+            args = _split_top_args(arg_list, src_bytes)
+            ln = node.start_point[0] + 1
+
+            if re.search(r"\bEigen::Quaternion", fn_txt):
+                check_quat_args(True, args, ln)
+            elif re.search(r"\btf2::Quaternion\b", fn_txt):
+                check_quat_args(False, args, ln)
+
+            # CPG003 & CPG006: lookupTransform / canTransform
+            if fn_leaf in ("lookupTransform", "canTransform") and len(args) >= 2:
+                f_tgt = _strip_quotes(args[0])
+                f_src = _strip_quotes(args[1])
+                if f_tgt and f_src:
+                    if f_tgt == f_src:
+                        emit(
+                            "CPG003",
+                            Severity.MEDIUM,
+                            Category.FRAME,
+                            ln,
+                            f"Self-transform lookup between identical frames (`{f_tgt}` -> `{f_src}`).",
+                            "Check target_frame and source_frame arguments.",
+                        )
+                    check_frame(f_tgt, ln, "`lookupTransform` target")
+                    check_frame(f_src, ln, "`lookupTransform` source")
+                    if (
+                        kinematic_graph is not None
+                        and f_tgt != f_src
+                        and f_tgt.lstrip("/") in urdf.links
+                        and f_src.lstrip("/") in urdf.links
+                        and not kinematic_graph.are_connected(f_tgt, f_src)
+                    ):
+                        emit(
+                            "CPG006",
+                            Severity.CRITICAL,
+                            Category.KINEMATIC_GRAPH,
+                            ln,
+                            f"Disconnected URDF kinematic path: `{f_tgt}` and `{f_src}` belong to separate joint components.",
+                            "Connect target and source links in your URDF/Xacro joint hierarchy.",
+                        )
+
+            # CPG004: Full AST argument subtree check (handles nested parens like `std::sin((yaw_deg) * M_PI / 180.0)`)
+            elif fn_leaf in ("sin", "cos", "tan", "setRPY") and args:
+                full_args = " ".join(args)
+                if not _CONV_GUARD_RE.search(full_args):
+                    deg_match = _DEG_VAR_RE.search(full_args)
+                    if deg_match:
+                        emit(
+                            "CPG004",
+                            Severity.CRITICAL,
+                            Category.UNIT,
+                            ln,
+                            f"Degree variable `{deg_match.group(1)}` passed to radian function `{fn_leaf}(...)` without conversion.",
+                            f"Convert via `angles::from_degrees({deg_match.group(1)})` or `* M_PI / 180.0`.",
+                        )
+
+            # CPG005: Unclamped asin/acos in quaternion/euler math (respects std::clamp AND enclosing `if (abs(sinp) >= 1)`)
+            elif fn_leaf in ("asin", "acos") and args:
+                arg_clean = args[0]
+                if _CLAMP_CALL_RE.search(arg_clean):
+                    continue
+                # Check enclosing `if_statement` domain guard anywhere up to function root
+                guarded_by_if = False
+                enclosing_fn: Optional[Node] = node.parent
+                cur = node.parent
+                while cur is not None:
+                    if cur.type == "if_statement":
+                        cond_t = _node_text(cur.child_by_field_name("condition"), src_bytes)
+                        if any(k in cond_t for k in ("abs(", "fabs(", ">= 1", "> 1", "<= -1", "< -1")):
+                            guarded_by_if = True
+                            break
+                    if cur.type == "function_definition":
+                        enclosing_fn = cur
+                        break
+                    cur = cur.parent
+                if guarded_by_if:
+                    continue
+
+                nearby = "\n".join(raw_lines[max(0, ln - 8) : ln])
+                has_local_clamp = bool(
+                    re.search(rf"\b{re.escape(arg_clean)}\s*=\s*(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\b", nearby)
+                    or re.search(rf"(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\s*\([^;]*\b{re.escape(arg_clean)}\b", nearby)
+                )
+                if has_local_clamp:
+                    continue
+
+                arg_l = arg_clean.lower()
+                fn_ctx = _node_text(enclosing_fn, src_bytes).lower() if enclosing_fn else ""
+                is_quat_ctx = (
+                    any(k in arg_l for k in ("sinp", "cosp", "quat", ".w", ".x", ".y", ".z"))
+                    or ("sinp" in fn_ctx or "cosp" in fn_ctx or "quaternion" in fn_ctx or "euler" in fn_ctx)
+                )
+                if is_quat_ctx:
+                    emit(
+                        "CPG005",
+                        Severity.HIGH,
+                        Category.QUATERNION,
+                        ln,
+                        f"Unclamped `{fn_leaf}({arg_clean})` in quaternion/Euler math can yield NaN on floating-point overshoot beyond [-1, 1].",
+                        f"Clamp input via `std::clamp({arg_clean}, -1.0, 1.0)` before calling `{fn_leaf}`.",
+                    )
 
     return findings

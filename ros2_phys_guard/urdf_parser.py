@@ -5,11 +5,10 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, List, Set, Tuple
 
 from ros2_phys_guard.models import URDFInfo
 
-# Standard global / convention frames referenced even when not declared inside a robot URDF.
 STANDARD_ROS_FRAMES = frozenset(
     {
         "map",
@@ -24,8 +23,6 @@ STANDARD_ROS_FRAMES = frozenset(
 _LINK_TAG_RE = re.compile(r"<link\b[^>]*\bname\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
 _JOINT_PARENT_RE = re.compile(r"<parent\b[^>]*\blink\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
 _JOINT_CHILD_RE = re.compile(r"<child\b[^>]*\blink\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
-
-
 _XACRO_VAR_RE = re.compile(r"\$\{[^}]+\}")
 
 
@@ -36,7 +33,7 @@ def _strip_prefix(name: str) -> str:
 
 
 def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
-    """Parse all `.urdf` and `.xacro` files to extract coordinate frames and joint links."""
+    """Parse all `.urdf` and `.xacro` files to extract coordinate frames and per-file joint topologies."""
     info = URDFInfo()
     for path in paths:
         try:
@@ -45,6 +42,8 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
             continue
 
         info.source_files.append(str(path))
+        file_links: Set[str] = set()
+        file_joints: List[Tuple[str, str, str]] = []
         parsed_xml = False
         try:
             root = ET.fromstring(text)
@@ -55,6 +54,7 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
                     cleaned = _strip_prefix(name) if name else ""
                     if cleaned and "$(" not in cleaned:
                         info.links.add(cleaned)
+                        file_links.add(cleaned)
                 elif link.tag.endswith("joint"):
                     j_name = link.attrib.get("name", "unnamed")
                     parent = ""
@@ -70,29 +70,34 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
                         info.macro_parameterized_links.add(c_clean)
                     if p_clean and "$(" not in p_clean:
                         info.links.add(p_clean)
+                        file_links.add(p_clean)
                     if c_clean and "$(" not in c_clean:
                         info.links.add(c_clean)
+                        file_links.add(c_clean)
                     if p_clean and c_clean:
-                        info.joints.append((j_name, p_clean, c_clean))
+                        edge = (j_name, p_clean, c_clean)
+                        info.joints.append(edge)
+                        file_joints.append(edge)
         except ET.ParseError:
             parsed_xml = False
 
-        # Xacro macros or partial snippets can still contain literal link names even if ET fails or skips macros
-        if not parsed_xml or ".xacro" in path.name.lower() or info.links == set():
+        if not parsed_xml or ".xacro" in path.name.lower() or not file_links:
             for match in _LINK_TAG_RE.finditer(text):
                 cleaned = _strip_prefix(match.group(1))
                 if cleaned and "$(" not in cleaned:
                     info.links.add(cleaned)
+                    file_links.add(cleaned)
             for match in _JOINT_PARENT_RE.finditer(text):
                 cleaned = _strip_prefix(match.group(1))
                 if cleaned and "$(" not in cleaned:
                     info.links.add(cleaned)
+                    file_links.add(cleaned)
             for match in _JOINT_CHILD_RE.finditer(text):
                 cleaned = _strip_prefix(match.group(1))
                 if cleaned and "$(" not in cleaned:
                     info.links.add(cleaned)
+                    file_links.add(cleaned)
 
-        # Track links declared inside `<xacro:macro>` blocks so parameterized mounts don't trigger orphan errors
         if "<xacro:macro" in text.lower():
             try:
                 root_m = ET.fromstring(text)
@@ -108,5 +113,7 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
                     lname = _strip_prefix(match.group(1))
                     if lname:
                         info.macro_parameterized_links.add(lname)
+
+        info.per_file_models[str(path)] = (file_links, file_joints)
 
     return info

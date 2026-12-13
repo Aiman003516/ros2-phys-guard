@@ -1,4 +1,4 @@
-"""Z3 SMT symbolic prover for ROS 2 control loops, time-step division, and bounds safety."""
+"""Z3 SMT symbolic prover with path-sensitive SSA branch merging for ROS 2 control loops."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import z3
 
 from ros2_phys_guard.models import Category, Finding, Severity
 
-# Identifiers representing time deltas, norms, or physical divisors where zero causes control crash/NaN.
 _CRITICAL_DIVISOR_NAMES = frozenset(
     {
         "dt",
@@ -39,7 +38,6 @@ def _is_critical_divisor(name: str, env_defs: Dict[str, z3.ArithRef]) -> bool:
     low = name.lower()
     if low in _CRITICAL_DIVISOR_NAMES or low.startswith("dt_") or low.endswith("_dt"):
         return True
-    # Also treat any variable explicitly defined as a difference of two timestamps (now - prev) as dt-like
     return low in env_defs and any(t in low for t in ("dt", "delta", "norm", "step", "period"))
 
 
@@ -48,7 +46,6 @@ def _to_z3_expr(
     vars_map: Dict[str, z3.ArithRef],
     extra_constraints: List[z3.BoolRef],
 ) -> Optional[z3.ArithRef]:
-    """Translate a restricted scalar Python AST expression into a Z3 Real expression."""
     if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
         return z3.RealVal(float(node.value))
 
@@ -108,7 +105,6 @@ def _to_z3_cmp(
     vars_map: Dict[str, z3.ArithRef],
     extra_constraints: List[z3.BoolRef],
 ) -> Optional[z3.BoolRef]:
-    """Translate simple scalar comparison expressions (`dt <= 0`, `dt > 1e-6`) into Z3 BoolRef."""
     if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1:
         lhs = _to_z3_expr(test.left, vars_map, extra_constraints)
         rhs = _to_z3_expr(test.comparators[0], vars_map, extra_constraints)
@@ -147,7 +143,7 @@ def _branch_exits_early(stmts: List[ast.stmt]) -> bool:
 
 
 class _FuncSMTAnalyzer:
-    """Symbolic path-sensitive analyzer using Z3 inside one function scope."""
+    """Symbolic path-sensitive analyzer using Z3 with proper SSA phi merging across branches."""
 
     def __init__(self, file_path: str, lines: List[str]) -> None:
         self.file_path = file_path
@@ -156,17 +152,25 @@ class _FuncSMTAnalyzer:
         self._seen: set[Tuple[int, str]] = set()
         self.vars_map: Dict[str, z3.ArithRef] = {}
         self.env_defs: Dict[str, z3.ArithRef] = {}
-        self.path_constraints: List[z3.BoolRef] = []
+        self._ver_counter = 0
+
+    def _fresh_var(self, name: str) -> z3.ArithRef:
+        self._ver_counter += 1
+        return z3.Real(f"{name}_v{self._ver_counter}")
 
     def analyze_function(self, func: ast.FunctionDef) -> List[Finding]:
-        # Pre-seed explicit default values for parameters if non-zero numeric defaults exist
-        self._walk_block(func.body, self.path_constraints)
+        self._walk_block(func.body, [], self.vars_map)
         return self.findings
 
-    def _walk_block(self, stmts: List[ast.stmt], constraints: List[z3.BoolRef]) -> None:
+    def _walk_block(
+        self,
+        stmts: List[ast.stmt],
+        constraints: List[z3.BoolRef],
+        branch_vars: Dict[str, z3.ArithRef],
+    ) -> Tuple[List[z3.BoolRef], Dict[str, z3.ArithRef]]:
         cur_constraints = list(constraints)
+        cur_vars = dict(branch_vars)
         for stmt in stmts:
-            # Skip explicit ZeroDivisionError try blocks
             if isinstance(stmt, ast.Try) and any(
                 isinstance(h.type, ast.Name) and h.type.id in ("ZeroDivisionError", "ArithmeticError", "Exception")
                 for h in stmt.handlers
@@ -174,68 +178,111 @@ class _FuncSMTAnalyzer:
                 continue
 
             if isinstance(stmt, ast.Assert):
-                c_assert = _to_z3_cmp(stmt.test, self.vars_map, cur_constraints)
+                c_assert = _to_z3_cmp(stmt.test, cur_vars, cur_constraints)
                 if c_assert is not None:
                     cur_constraints.append(c_assert)
                 continue
 
-            # Check expressions inside this statement BEFORE updating target bindings
-            self._check_node_divisions(stmt, cur_constraints)
+            self._check_node_divisions(stmt, cur_constraints, cur_vars)
 
+            # Support both `dt = ...` and `dt: float = ...`
+            assign_target: Optional[str] = None
+            assign_val: Optional[ast.AST] = None
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-                tgt = stmt.targets[0].id
-                rhs = _to_z3_expr(stmt.value, self.vars_map, cur_constraints)
+                assign_target, assign_val = stmt.targets[0].id, stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                assign_target, assign_val = stmt.target.id, stmt.value
+
+            if assign_target is not None and assign_val is not None:
+                rhs = _to_z3_expr(assign_val, cur_vars, cur_constraints)
                 if rhs is not None:
-                    # Fresh SSA version for reassigned variables to keep Z3 satisfiable
-                    ver = z3.Real(f"{tgt}_v{stmt.lineno}")
-                    self.vars_map[tgt] = ver
-                    self.env_defs[tgt.lower()] = ver
+                    ver = self._fresh_var(assign_target)
+                    cur_vars[assign_target] = ver
+                    self.env_defs[assign_target.lower()] = ver
                     cur_constraints.append(ver == rhs)
-                elif tgt in self.vars_map:
-                    # Variable overwritten with opaque external call -> release prior definition constraint cleanly
-                    ver = z3.Real(f"{tgt}_v{stmt.lineno}")
-                    self.vars_map[tgt] = ver
+                elif assign_target in cur_vars:
+                    ver = self._fresh_var(assign_target)
+                    cur_vars[assign_target] = ver
 
             elif isinstance(stmt, ast.If):
-                cond_z3 = _to_z3_cmp(stmt.test, self.vars_map, cur_constraints)
+                cond_z3 = _to_z3_cmp(stmt.test, cur_vars, cur_constraints)
                 then_constraints = list(cur_constraints)
                 else_constraints = list(cur_constraints)
                 if cond_z3 is not None:
                     then_constraints.append(cond_z3)
                     else_constraints.append(z3.Not(cond_z3))
 
-                self._walk_block(stmt.body, then_constraints)
-                self._walk_block(stmt.orelse, else_constraints)
+                then_out_c, then_vars = self._walk_block(stmt.body, then_constraints, cur_vars)
+                else_out_c, else_vars = self._walk_block(stmt.orelse, else_constraints, cur_vars)
 
-                # If `if dt <= 0: return`, then all subsequent statements have `Not(dt <= 0)`!
-                if cond_z3 is not None and _branch_exits_early(stmt.body) and not _branch_exits_early(stmt.orelse):
+                then_exits = _branch_exits_early(stmt.body)
+                else_exits = _branch_exits_early(stmt.orelse)
+
+                if cond_z3 is not None and then_exits and not else_exits:
                     cur_constraints.append(z3.Not(cond_z3))
-                elif cond_z3 is not None and _branch_exits_early(stmt.orelse) and not _branch_exits_early(stmt.body):
+                    cur_vars = else_vars
+                    cur_constraints.extend(c for c in else_out_c if c not in cur_constraints)
+                elif cond_z3 is not None and else_exits and not then_exits:
                     cur_constraints.append(cond_z3)
+                    cur_vars = then_vars
+                    cur_constraints.extend(c for c in then_out_c if c not in cur_constraints)
+                elif cond_z3 is not None and not then_exits and not else_exits:
+                    # Merge reassigned SSA variables across branches via Z3 phi node: `If(cond, then_v, else_v)`
+                    changed_keys = {
+                        k
+                        for k in (set(then_vars) | set(else_vars))
+                        if then_vars.get(k) is not cur_vars.get(k) or else_vars.get(k) is not cur_vars.get(k)
+                    }
+                    # Preserve branch assignment definitions cleanly in solver context
+                    for c in then_out_c:
+                        if c not in cur_constraints and c is not cond_z3:
+                            cur_constraints.append(z3.Implies(cond_z3, c))
+                    for c in else_out_c:
+                        if c not in cur_constraints and c is not z3.Not(cond_z3):
+                            cur_constraints.append(z3.Implies(z3.Not(cond_z3), c))
+                    for k in sorted(changed_keys):
+                        t_v = then_vars.get(k, cur_vars.get(k))
+                        e_v = else_vars.get(k, cur_vars.get(k))
+                        if t_v is not None and e_v is not None:
+                            merged = self._fresh_var(k)
+                            cur_vars[k] = merged
+                            self.env_defs[k.lower()] = merged
+                            cur_constraints.append(merged == z3.If(cond_z3, t_v, e_v))
 
-    def _check_node_divisions(self, node: ast.AST, constraints: List[z3.BoolRef]) -> None:
+        return cur_constraints, cur_vars
+
+    def _check_node_divisions(
+        self,
+        node: ast.AST,
+        constraints: List[z3.BoolRef],
+        cur_vars: Dict[str, z3.ArithRef],
+    ) -> None:
         if isinstance(node, ast.If):
-            # Handled per-branch in _walk_block; check only the condition expression itself
-            self._check_node_divisions(node.test, constraints)
+            self._check_node_divisions(node.test, constraints, cur_vars)
             return
         if isinstance(node, ast.IfExp):
-            self._check_node_divisions(node.test, constraints)
-            cond_z3 = _to_z3_cmp(node.test, self.vars_map, constraints)
+            self._check_node_divisions(node.test, constraints, cur_vars)
+            cond_z3 = _to_z3_cmp(node.test, cur_vars, constraints)
             body_c = list(constraints) + ([cond_z3] if cond_z3 is not None else [])
             else_c = list(constraints) + ([z3.Not(cond_z3)] if cond_z3 is not None else [])
-            self._check_node_divisions(node.body, body_c)
-            self._check_node_divisions(node.orelse, else_c)
+            self._check_node_divisions(node.body, body_c, cur_vars)
+            self._check_node_divisions(node.orelse, else_c, cur_vars)
             return
 
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            self._verify_divisor_nonzero(node, constraints)
+            self._verify_divisor_nonzero(node, constraints, cur_vars)
 
         for child in ast.iter_child_nodes(node):
-            self._check_node_divisions(child, constraints)
+            self._check_node_divisions(child, constraints, cur_vars)
 
-    def _verify_divisor_nonzero(self, node: ast.BinOp, constraints: List[z3.BoolRef]) -> None:
+    def _verify_divisor_nonzero(
+        self,
+        node: ast.BinOp,
+        constraints: List[z3.BoolRef],
+        cur_vars: Dict[str, z3.ArithRef],
+    ) -> None:
         div_name = node.right.id if isinstance(node.right, ast.Name) else ""
-        rhs_z3 = _to_z3_expr(node.right, self.vars_map, constraints)
+        rhs_z3 = _to_z3_expr(node.right, cur_vars, constraints)
         if rhs_z3 is None:
             return
         if div_name and not _is_critical_divisor(div_name, self.env_defs):
