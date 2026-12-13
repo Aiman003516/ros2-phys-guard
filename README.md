@@ -17,8 +17,8 @@ Deterministic **physical-semantics, coordinate-frame, quaternion, and SI-unit PR
 | `YPG003` / `YPG004` | YAML Config Sanity | Missing URDF frame names in ROS 2 parameter YAMLs, plus degree-sized numbers (`|val| > 2*pi`) stored in `*_rad` keys |
 
 ## License & Commercial Core
-- **This public wedge (`ros2-phys-guard`):** Licensed under **BSL 1.1** (`LICENSE`) — free for internal robotics CI/CD, research, and personal projects; third-party SaaS hosting or commercial resale requires a commercial license.
-- **Enterprise & Pre-Release Compliance (`physguard-pro`):** Multi-node `Launch/YAML/DDS QoS` contracts, signed **EU CRA / ISO 10218:2025 / ISO 13482** pre-release evidence bundles, and air-gapped Docker appliances are offered commercially.
+- **This public wedge (`ros2-phys-guard`):** Licensed under **Apache License 2.0** (`LICENSE`) — free and open-source for internal robotics CI/CD, research, and commercial robotics workflows.
+- **Enterprise & Pre-Release Compliance (`physguard-pro`):** Multi-node `Launch/YAML/ros2_control/DDS QoS` contracts, signed **EU Machinery Regulation (EU) 2023/1230 / ISO 10218:2025 / ISO 3691-4:2023 / EU CRA** pre-release evidence bundles, and air-gapped Docker appliances are offered commercially.
 
 ## Quick Usage
 ```bash
