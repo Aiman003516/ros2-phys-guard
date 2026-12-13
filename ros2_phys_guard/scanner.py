@@ -41,10 +41,19 @@ _SEVERITY_RANK = {
 }
 
 
-def _is_test_file(path: Path) -> bool:
-    """Return True if path lives in a test directory or is an automated test file."""
-    lower_parts = {p.lower() for p in path.parts}
-    if lower_parts & {"test", "tests", "testing"}:
+def _relative_parts(path: Path, root: Path | None) -> tuple[str, ...]:
+    if root is None:
+        return path.parts
+    try:
+        return path.relative_to(root).parts
+    except ValueError:
+        return (path.name,)
+
+
+def _is_test_file(path: Path, root: Path | None = None) -> bool:
+    """Return True if relative path under `root` lives in a test directory or is a test file."""
+    rel_dir_parts = {p.lower() for p in _relative_parts(path, root)[:-1]}
+    if rel_dir_parts & {"test", "tests", "testing"}:
         return True
     stem = path.stem.lower()
     return stem.startswith(("test_", "integration_test_")) or stem.endswith("_test")
@@ -62,7 +71,7 @@ def _iter_files(root: Path, include_tests: bool = False) -> Iterable[Path]:
         ]
         for fname in filenames:
             p = Path(dirpath) / fname
-            if not include_tests and _is_test_file(p):
+            if not include_tests and _is_test_file(p, root):
                 continue
             yield p
 
@@ -89,10 +98,10 @@ def scan_path(
             findings.extend(check_python_file(p, urdf_info))
         elif ext in _CPP_EXTS:
             scanned_count += 1
-            findings.extend(check_cpp_file(p, urdf_info))
+            findings.extend(check_cpp_file(p, urdf_info, root=target))
         elif ext in _YAML_EXTS:
             scanned_count += 1
-            findings.extend(check_yaml_file(p, urdf_info))
+            findings.extend(check_yaml_file(p, urdf_info, root=target))
 
     findings.sort(key=lambda f: (_SEVERITY_RANK[f.severity], f.file_path, f.line))
     return ScanReport(

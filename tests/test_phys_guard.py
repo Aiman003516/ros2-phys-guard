@@ -475,10 +475,36 @@ void safe_cpp(double yaw_deg, double sinp, Eigen::Quaterniond eq) {
 void broken_brace(double x, double y, double z, double w) {
     Eigen::Quaterniond q{x, y, z, w};
 }
+
+Eigen::Quaterniond from_xyzw_proto(double q_x, double q_y, double q_z, double q_w);
 """,
     )
     report = scan_path(tmp_path)
-    # ONLY broken_brace CPG001 should fire; zero false positives across all guarded/multi-model patterns
+    # ONLY broken_brace CPG001 should fire; from_xyzw_proto must NOT trigger
     assert len(report.findings) == 1
     assert report.findings[0].rule_id == "CPG001"
+
+
+def test_ancestor_test_dir_not_skipped_and_smt_unmodeled_branch(tmp_path: Path) -> None:
+    robot_ws = tmp_path / "test" / "my_robot"
+    _write(
+        robot_ws,
+        "urdf/bot.urdf",
+        '<robot name="b"><link name="base_link"/><link name="cam_link"/></robot>',
+    )
+    _write(
+        robot_ws,
+        "src/control.py",
+        """
+def compute(flag, dt_s):
+    if custom_sensor_ready(flag):
+        dt_s = 0.0
+    else:
+        dt_s = 0.01
+    return 1.0 / dt_s
+""",
+    )
+    rep = scan_path(robot_ws)
+    assert rep.files_scanned == 1
+    assert any(f.rule_id == "PG007" for f in rep.findings)
 

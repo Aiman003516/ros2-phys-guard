@@ -69,7 +69,16 @@ def _split_top_args(raw_list_node: Optional[Node], src_bytes: bytes) -> List[str
     return [_node_text(ch, src_bytes).strip() for ch in raw_list_node.children if ch.is_named]
 
 
-def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
+def _rel_dir_parts(path: Path, root: Optional[Path]) -> Set[str]:
+    if root is None:
+        return {p.lower() for p in path.parts[:-1]}
+    try:
+        return {p.lower() for p in path.relative_to(root).parts[:-1]}
+    except ValueError:
+        return set()
+
+
+def check_cpp_file(path: Path, urdf: URDFInfo, root: Optional[Path] = None) -> List[Finding]:
     """Run deterministic tree-sitter-cpp checks on a ROS 2 C++ source or header file."""
     try:
         raw_text = path.read_text(encoding="utf-8", errors="replace")
@@ -107,7 +116,7 @@ def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
 
     def check_frame(frame: str, lineno: int, ctx: str) -> None:
         clean = frame.lstrip("/")
-        is_test = any(p.lower() in ("test", "tests") for p in path.parts) or path.name.lower().startswith("test_")
+        is_test = bool(_rel_dir_parts(path, root) & {"test", "tests", "testing"}) or path.name.lower().startswith("test_")
         if not clean or not urdf.has_urdf or len(urdf.links) < 2 or is_test or clean in allowed_frames:
             return
         matches = difflib.get_close_matches(clean, sorted(allowed_frames), n=1, cutoff=0.6)
@@ -186,13 +195,22 @@ def check_cpp_file(path: Path, urdf: URDFInfo) -> List[Finding]:
                             check_quat_args(is_eigen, _split_top_args(arg_holder, src_bytes), node.start_point[0] + 1)
                     elif sub.type == "function_declarator":
                         # C++ Most Vexing Parse in tree-sitter-cpp when ctor args are identifiers: `q(x, y, z, w);`
+                        # Skip real typed function prototypes like `Eigen::Quaterniond from_xyzw(double q_x, ...);`
                         plist = None
                         for ch in sub.children:
                             if ch.type == "parameter_list":
                                 plist = ch
                                 break
                         if plist is not None:
-                            check_quat_args(is_eigen, _split_top_args(plist, src_bytes), node.start_point[0] + 1)
+                            has_typed_param = any(
+                                gc.type == "primitive_type"
+                                or gc.child_by_field_name("declarator") is not None
+                                or any(ggc.type == "primitive_type" for ggc in gc.children)
+                                for gc in plist.children
+                                if gc.type == "parameter_declaration"
+                            )
+                            if not has_typed_param:
+                                check_quat_args(is_eigen, _split_top_args(plist, src_bytes), node.start_point[0] + 1)
 
         # 3) Function / method calls: lookupTransform, sin/cos/tan/setRPY, asin/acos, temporary Quaternion(...)
         elif node.type == "call_expression":

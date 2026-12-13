@@ -5,7 +5,7 @@ from __future__ import annotations
 import difflib
 import math
 from pathlib import Path
-from typing import Any, List, Set, Tuple
+from typing import Any, List, Optional, Set, Tuple
 
 import yaml
 
@@ -16,9 +16,15 @@ _FRAME_KEY_SUFFIXES = ("frame_id", "child_frame_id", "_frame")
 _SKIP_FRAME_KEYS = frozenset({"use_sim_time", "grab_frame_rate", "pub_frame_rate"})
 
 
-def _is_test_path(path: Path) -> bool:
-    parts = {p.lower() for p in path.parts}
-    return bool(parts & {"test", "tests"}) or path.name.lower().startswith("test_")
+def _is_test_path(path: Path, root: Optional[Path] = None) -> bool:
+    if root is not None:
+        try:
+            parts = {p.lower() for p in path.relative_to(root).parts[:-1]}
+        except ValueError:
+            parts = set()
+    else:
+        parts = {p.lower() for p in path.parts[:-1]}
+    return bool(parts & {"test", "tests", "testing"}) or path.name.lower().startswith("test_")
 
 
 def _walk_yaml(obj: Any, prefix: str = "") -> List[Tuple[str, Any]]:
@@ -39,9 +45,9 @@ def _walk_yaml(obj: Any, prefix: str = "") -> List[Tuple[str, Any]]:
     return items
 
 
-def check_yaml_file(path: Path, urdf: URDFInfo) -> List[Finding]:
+def check_yaml_file(path: Path, urdf: URDFInfo, root: Optional[Path] = None) -> List[Finding]:
     """Inspect ROS 2 YAML parameter files for unknown frame names and radian sanity."""
-    if _is_test_path(path):
+    if _is_test_path(path, root=root):
         return []
     try:
         raw_text = path.read_text(encoding="utf-8", errors="replace")

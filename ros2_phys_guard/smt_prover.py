@@ -212,6 +212,8 @@ class _FuncSMTAnalyzer:
                     then_constraints.append(cond_z3)
                     else_constraints.append(z3.Not(cond_z3))
 
+                then_base_len = len(then_constraints)
+                else_base_len = len(else_constraints)
                 then_out_c, then_vars = self._walk_block(stmt.body, then_constraints, cur_vars)
                 else_out_c, else_vars = self._walk_block(stmt.orelse, else_constraints, cur_vars)
 
@@ -221,33 +223,49 @@ class _FuncSMTAnalyzer:
                 if cond_z3 is not None and then_exits and not else_exits:
                     cur_constraints.append(z3.Not(cond_z3))
                     cur_vars = else_vars
-                    cur_constraints.extend(c for c in else_out_c if c not in cur_constraints)
+                    cur_constraints.extend(else_out_c[else_base_len:])
                 elif cond_z3 is not None and else_exits and not then_exits:
                     cur_constraints.append(cond_z3)
                     cur_vars = then_vars
-                    cur_constraints.extend(c for c in then_out_c if c not in cur_constraints)
-                elif cond_z3 is not None and not then_exits and not else_exits:
-                    # Merge reassigned SSA variables across branches via Z3 phi node: `If(cond, then_v, else_v)`
+                    cur_constraints.extend(then_out_c[then_base_len:])
+                elif not then_exits and not else_exits:
                     changed_keys = {
                         k
                         for k in (set(then_vars) | set(else_vars))
                         if then_vars.get(k) is not cur_vars.get(k) or else_vars.get(k) is not cur_vars.get(k)
                     }
-                    # Preserve branch assignment definitions cleanly in solver context
-                    for c in then_out_c:
-                        if c not in cur_constraints and c is not cond_z3:
+                    if cond_z3 is not None:
+                        for c in then_out_c[then_base_len:]:
                             cur_constraints.append(z3.Implies(cond_z3, c))
-                    for c in else_out_c:
-                        if c not in cur_constraints and c is not z3.Not(cond_z3):
+                        for c in else_out_c[else_base_len:]:
                             cur_constraints.append(z3.Implies(z3.Not(cond_z3), c))
-                    for k in sorted(changed_keys):
-                        t_v = then_vars.get(k, cur_vars.get(k))
-                        e_v = else_vars.get(k, cur_vars.get(k))
-                        if t_v is not None and e_v is not None:
-                            merged = self._fresh_var(k)
-                            cur_vars[k] = merged
-                            self.env_defs[k.lower()] = merged
-                            cur_constraints.append(merged == z3.If(cond_z3, t_v, e_v))
+                        for k in sorted(changed_keys):
+                            t_v = then_vars.get(k, cur_vars.get(k))
+                            e_v = else_vars.get(k, cur_vars.get(k))
+                            if t_v is not None and e_v is not None:
+                                merged = self._fresh_var(k)
+                                cur_vars[k] = merged
+                                self.env_defs[k.lower()] = merged
+                                cur_constraints.append(merged == z3.If(cond_z3, t_v, e_v))
+                    elif changed_keys:
+                        # Unmodeled condition: havoc changed variables via fresh unguarded SSA symbols or phi Bool
+                        branch_sym = z3.Bool(f"unmodeled_branch_{self._ver_counter}")
+                        for c in then_out_c[then_base_len:]:
+                            cur_constraints.append(z3.Implies(branch_sym, c))
+                        for c in else_out_c[else_base_len:]:
+                            cur_constraints.append(z3.Implies(z3.Not(branch_sym), c))
+                        for k in sorted(changed_keys):
+                            t_v = then_vars.get(k, cur_vars.get(k))
+                            e_v = else_vars.get(k, cur_vars.get(k))
+                            if t_v is not None and e_v is not None:
+                                merged = self._fresh_var(k)
+                                cur_vars[k] = merged
+                                self.env_defs[k.lower()] = merged
+                                cur_constraints.append(merged == z3.If(branch_sym, t_v, e_v))
+                            else:
+                                merged = self._fresh_var(k)
+                                cur_vars[k] = merged
+                                self.env_defs[k.lower()] = merged
 
         return cur_constraints, cur_vars
 
