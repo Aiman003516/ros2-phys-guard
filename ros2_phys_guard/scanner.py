@@ -95,7 +95,7 @@ def scan_path(
         ext = p.suffix.lower()
         if ext == ".py":
             scanned_count += 1
-            findings.extend(check_python_file(p, urdf_info))
+            findings.extend(check_python_file(p, urdf_info, root=target))
         elif ext in _CPP_EXTS:
             scanned_count += 1
             findings.extend(check_cpp_file(p, urdf_info, root=target))

@@ -501,10 +501,27 @@ def compute(flag, dt_s):
         dt_s = 0.0
     else:
         dt_s = 0.01
-    return 1.0 / dt_s
+    pose_frame_check = "nonexistent_cam_frame"
+    return 1.0 / dt_s, pose_frame_check
+""",
+    )
+    _write(
+        robot_ws,
+        "src/frame_node.py",
+        """
+def publish_tf(msg):
+    msg.header.frame_id = "bogus_optical_frame"
 """,
     )
     rep = scan_path(robot_ws)
-    assert rep.files_scanned == 1
+    assert rep.files_scanned == 2
     assert any(f.rule_id == "PG007" for f in rep.findings)
+    assert any(f.rule_id == "PG003" for f in rep.findings)
+    # Also verify standalone check_python_file with ancestor `test` dir does not suppress PG003
+    from ros2_phys_guard.checkers.python_checker import check_python_file
+    from ros2_phys_guard.urdf_parser import parse_urdf_files
+
+    urdf_info = parse_urdf_files([robot_ws / "urdf" / "bot.urdf"])
+    standalone = check_python_file(robot_ws / "src" / "frame_node.py", urdf_info)
+    assert any(f.rule_id == "PG003" for f in standalone)
 

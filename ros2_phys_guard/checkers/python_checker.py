@@ -107,8 +107,9 @@ def _expr_contains_conversion(node: ast.AST, func_names: frozenset[str], scale_k
 class _PythonPhysVisitor(ast.NodeVisitor):
     """AST visitor collecting physical-semantics findings in a Python ROS 2 module."""
 
-    def __init__(self, file_path: str, source_lines: List[str], urdf: URDFInfo) -> None:
+    def __init__(self, file_path: str, source_lines: List[str], urdf: URDFInfo, root: Optional[Path] = None) -> None:
         self.file_path = file_path
+        self.root = root
         self.lines = source_lines
         self.urdf = urdf
         self.findings: List[Finding] = []
@@ -247,7 +248,14 @@ class _PythonPhysVisitor(ast.NodeVisitor):
     def _check_frame_literal(self, frame: str, lineno: int, context: str) -> None:
         clean = frame.lstrip("/")
         p_obj = Path(self.file_path)
-        is_test = any(p.lower() in ("test", "tests") for p in p_obj.parts) or p_obj.name.lower().startswith("test_")
+        if self.root is not None:
+            try:
+                dir_parts = {p.lower() for p in p_obj.relative_to(self.root).parts[:-1]}
+            except ValueError:
+                dir_parts = {p_obj.parent.name.lower()}
+        else:
+            dir_parts = {p_obj.parent.name.lower()}
+        is_test = bool(dir_parts & {"test", "tests", "testing"}) or p_obj.stem.lower().startswith(("test_", "integration_test_"))
         if not clean or not self.urdf.has_urdf or len(self.urdf.links) < 2 or is_test:
             return
         if clean not in self.allowed_frames:
@@ -566,7 +574,7 @@ class _PythonPhysVisitor(ast.NodeVisitor):
                 )
 
 
-def check_python_file(path: Path, urdf: URDFInfo) -> List[Finding]:
+def check_python_file(path: Path, urdf: URDFInfo, root: Optional[Path] = None) -> List[Finding]:
     """Run deterministic AST physical-semantics checks on a single Python file."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -577,7 +585,7 @@ def check_python_file(path: Path, urdf: URDFInfo) -> List[Finding]:
     except SyntaxError:
         return []
     lines = text.splitlines()
-    visitor = _PythonPhysVisitor(str(path), lines, urdf)
+    visitor = _PythonPhysVisitor(str(path), lines, urdf, root=root)
     visitor.visit(tree)
     findings = visitor.findings
     findings.extend(check_python_smt(tree, str(path), lines))
