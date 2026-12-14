@@ -525,3 +525,18 @@ def publish_tf(msg):
     standalone = check_python_file(robot_ws / "src" / "frame_node.py", urdf_info)
     assert any(f.rule_id == "PG003" for f in standalone)
 
+    # Production paths containing substring "test" must NOT be skipped
+    for rel_prod in ("src/contest_controller.py", "src/latest_planner.py", "attestation/node.py"):
+        _write(
+            robot_ws,
+            rel_prod,
+            """
+def pub_fn(msg):
+    msg.header.frame_id = "bogus_optical_frame"
+""",
+        )
+    rep_sub = scan_path(robot_ws)
+    assert rep_sub.files_scanned == 5
+    flagged_files = {Path(f.file_path).name for f in rep_sub.findings if f.rule_id == "PG003"}
+    assert {"contest_controller.py", "latest_planner.py", "node.py"}.issubset(flagged_files)
+

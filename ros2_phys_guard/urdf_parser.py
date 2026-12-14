@@ -46,6 +46,8 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
         file_joints: List[Tuple[str, str, str]] = []
         parsed_xml = False
         try:
+            if re.search(r"<!(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
+                raise ET.ParseError("Blocked DOCTYPE/ENTITY declaration")
             root = ET.fromstring(text)
             parsed_xml = True
             for link in root.iter():
