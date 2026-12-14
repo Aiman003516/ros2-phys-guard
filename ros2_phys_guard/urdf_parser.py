@@ -32,6 +32,13 @@ def _strip_prefix(name: str) -> str:
     return cleaned.lstrip("_/").strip()
 
 
+def _safe_xml_fromstring(text: str) -> ET.Element:
+    """Parse XML text after rejecting DTD/ENTITY expansion declarations."""
+    if re.search(r"<!(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
+        raise ET.ParseError("Blocked DOCTYPE/ENTITY declaration")
+    return ET.fromstring(text)
+
+
 def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
     """Parse all `.urdf` and `.xacro` files to extract coordinate frames and per-file joint topologies."""
     info = URDFInfo()
@@ -46,9 +53,7 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
         file_joints: List[Tuple[str, str, str]] = []
         parsed_xml = False
         try:
-            if re.search(r"<!(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
-                raise ET.ParseError("Blocked DOCTYPE/ENTITY declaration")
-            root = ET.fromstring(text)
+            root = _safe_xml_fromstring(text)
             parsed_xml = True
             for link in root.iter():
                 if link.tag.endswith("link"):
@@ -102,7 +107,7 @@ def parse_urdf_files(paths: Iterable[Path]) -> URDFInfo:
 
         if "<xacro:macro" in text.lower():
             try:
-                root_m = ET.fromstring(text)
+                root_m = _safe_xml_fromstring(text)
                 for elem in root_m.iter():
                     if elem.tag.endswith("macro"):
                         for sub in elem.iter():

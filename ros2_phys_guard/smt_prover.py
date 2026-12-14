@@ -220,12 +220,14 @@ class _FuncSMTAnalyzer:
                 then_exits = _branch_exits_early(stmt.body)
                 else_exits = _branch_exits_early(stmt.orelse)
 
-                if cond_z3 is not None and then_exits and not else_exits:
-                    cur_constraints.append(z3.Not(cond_z3))
+                if then_exits and not else_exits:
+                    if cond_z3 is not None:
+                        cur_constraints.append(z3.Not(cond_z3))
                     cur_vars = else_vars
                     cur_constraints.extend(else_out_c[else_base_len:])
-                elif cond_z3 is not None and else_exits and not then_exits:
-                    cur_constraints.append(cond_z3)
+                elif else_exits and not then_exits:
+                    if cond_z3 is not None:
+                        cur_constraints.append(cond_z3)
                     cur_vars = then_vars
                     cur_constraints.extend(then_out_c[then_base_len:])
                 elif not then_exits and not else_exits:

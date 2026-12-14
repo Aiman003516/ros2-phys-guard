@@ -540,3 +540,35 @@ def pub_fn(msg):
     flagged_files = {Path(f.file_path).name for f in rep_sub.findings if f.rule_id == "PG003"}
     assert {"contest_controller.py", "latest_planner.py", "node.py"}.issubset(flagged_files)
 
+
+def test_xacro_macro_dtd_rejected_and_unmodeled_early_exit_z3(tmp_path: Path) -> None:
+    """URDF parser must reject DOCTYPE/ENTITY inside <xacro:macro> and Z3 must preserve surviving else constraints."""
+    import ast
+    from ros2_phys_guard.smt_prover import check_python_smt
+    from ros2_phys_guard.urdf_parser import parse_urdf_files
+
+    crafted = tmp_path / "evil.urdf.xacro"
+    crafted.write_text(
+        '<?xml version="1.0"?>\n'
+        '<!DOCTYPE robot [ <!ENTITY xxe "pwned"> ]>\n'
+        '<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="bot">\n'
+        '  <xacro:macro name="arm"><link name="&xxe;_link"/></xacro:macro>\n'
+        '</robot>\n',
+        encoding="utf-8",
+    )
+    info = parse_urdf_files([crafted])
+    # Fallback regex ignores entity expansion `&xxe;_link` vs ET parse; critically ET did NOT expand &xxe; -> "pwned_link"
+    assert "pwned_link" not in info.links
+    assert "pwned_link" not in info.macro_parameterized_links
+
+    src = """
+def compute(flag):
+    if custom_ready(flag):
+        return 0.0
+    else:
+        dt = 0.02
+    return 1.0 / dt
+"""
+    assert check_python_smt(ast.parse(src), "early_exit.py", src.splitlines()) == []
+
+
