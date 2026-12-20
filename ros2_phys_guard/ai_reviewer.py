@@ -90,7 +90,6 @@ def _default_gemini_caller(model_name: str, prompt: str) -> str:
     url = f"{_GEMINI_API_BASE}/{clean_model}:generateContent"
     gen_cfg: Dict[str, object] = {
         "responseMimeType": "application/json",
-        "temperature": 0.1,
     }
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],

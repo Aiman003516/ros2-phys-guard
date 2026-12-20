@@ -572,3 +572,193 @@ def compute(flag):
     assert check_python_smt(ast.parse(src), "early_exit.py", src.splitlines()) == []
 
 
+def test_smt_while_loop_in_loop_clamp_no_fp_and_unguarded_mutation_caught() -> None:
+    """In-loop max(dt, 1e-6) avoids FP PG007, while pre-loop constant does not hide unguarded loop mutation."""
+    import ast
+    from ros2_phys_guard.smt_prover import check_python_smt
+
+    safe_loop = """
+def control_loop(running, now, last):
+    dt = 0.0
+    while running:
+        dt = max(now - last, 1e-6)
+        rate = 1.0 / dt
+        last = now
+"""
+    assert check_python_smt(ast.parse(safe_loop), "safe_loop.py", safe_loop.splitlines()) == []
+
+    unsafe_loop = """
+def control_loop(running, now, last):
+    dt = 0.01
+    while running:
+        dt = now - last
+        rate = 1.0 / dt
+        last = now
+"""
+    findings = check_python_smt(ast.parse(unsafe_loop), "unsafe_loop.py", unsafe_loop.splitlines())
+    assert len(findings) == 1
+    assert findings[0].rule_id == "PG007"
+
+
+def test_smt_try_augassign_tuple_and_checker_edge_fixes(tmp_path: Path) -> None:
+    """Verify AugAssign, tuple unpacking, non-ZeroDiv try handlers, C++ std::numbers::pi, and positive Python clamp."""
+    import ast
+    from unittest.mock import patch
+    from ros2_phys_guard.smt_prover import check_python_smt
+    from ros2_phys_guard.ai_reviewer import _default_gemini_caller
+
+    # 1) `dt -= 0.01` after `dt = 0.01` must trigger PG007; non-ZeroDivisionError `except ValueError:` must NOT hide PG007
+    src_smt = """
+def step(pairs, x):
+    dt = 0.01
+    dt -= 0.01
+    try:
+        for i, q_norm in pairs:
+            y = 1.0 / dt
+            z = 1.0 / q_norm
+    except ValueError:
+        pass
+"""
+    smt_findings = check_python_smt(ast.parse(src_smt), "step.py", src_smt.splitlines())
+    assert len(smt_findings) >= 2
+
+    # 2) CPG004: 180.0 / M_PI is rad->deg (caught); std::numbers::pi / 180.0 is valid deg->rad (clean)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "angles.cpp").write_text(
+        """
+#include <cmath>
+#include <numbers>
+void f(double yaw_deg, double roll_deg) {
+  double bad = std::sin(yaw_deg * 180.0 / M_PI);
+  double ok = std::cos(roll_deg * std::numbers::pi / 180.0);
+}
+""",
+        encoding="utf-8",
+    )
+    # 3) PG005 & PG004 in Python: positive `if abs(sinp) < 1.0:` clean; `offset_mm + 100` still caught
+    (tmp_path / "src" / "py_math.py").write_text(
+        """
+import math
+def euler(sinp, offset_mm, pose):
+    if abs(sinp) < 1.0:
+        pitch = math.asin(sinp)
+    pose.position.x = offset_mm + 100
+    return pitch
+""",
+        encoding="utf-8",
+    )
+    rep = scan_path(tmp_path)
+    cpg4 = [f for f in rep.findings if f.rule_id == "CPG004"]
+    assert len(cpg4) == 1 and "yaw_deg" in cpg4[0].message
+    assert not any(f.rule_id == "PG005" for f in rep.findings)
+    assert any(f.rule_id == "PG004" and "offset_mm" in f.message for f in rep.findings)
+
+    # 4) ai_reviewer omits unsupported temperature parameter for gemini-3.5-flash-lite
+    captured_json = {}
+
+    class DummyResp:
+        ok = True
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=30):
+        captured_json.update(json or {})
+        return DummyResp()
+
+    with patch.dict("os.environ", {"GEMINI_API_KEY": "dummy-key"}):
+        with patch("ros2_phys_guard.ai_reviewer.requests.post", side_effect=fake_post):
+            _default_gemini_caller("gemini-3.5-flash-lite", "hi")
+    assert "temperature" not in captured_json["generationConfig"]
+
+
+def test_smt_soundness_augassign_div_boolop_try_tuple_and_checker_direction(tmp_path: Path) -> None:
+    """Verify x /= dt, Try propagation/termination, partial BoolOp Or/And, constant tuple unpacking, and directional unit math."""
+    import ast
+    from ros2_phys_guard.smt_prover import check_python_smt
+
+    # 1) AugAssign `/=` (`x /= dt`), partial `Or`/`And`, early-exit Try guard, `dt = 0.0` under `except Exception`, tuple unpack
+    smt_code = """
+def cases(flag, s, x):
+    dt = 0.0
+    if flag() or dt > 0.0:
+        x /= dt  # UNSAFE: dt can be 0 when flag() is truthy!
+    if flag() and dt <= 0.0:
+        return 0.0
+    a = 1.0 / dt  # UNSAFE: partial And negated could allow flag()==False and dt==0!
+
+def try_early_exit(s):
+    try:
+        dt = max(float(s), 1e-6)
+    except ValueError:
+        return 0.0
+    return 1.0 / dt  # SAFE: handler returned, so dt >= 1e-6 holds
+
+def try_swallow_zero():
+    dt = 0.01
+    try:
+        dt = 0.0
+    except Exception:
+        pass
+    return 1.0 / dt  # UNSAFE: dt reset to 0 inside try before pass
+
+def tuple_ok():
+    dt, err = 0.01, 1.0
+    return err / dt  # SAFE: constant tuple binding
+
+def nested_partial_and(flag):
+    x, y, dt = 1.0, 1.0, 0.0
+    if (flag() and x > 0.0) and y > 0.0:
+        return 0.0
+    return 1.0 / dt  # UNSAFE: flag()==False leaves dt==0
+"""
+    findings_smt = check_python_smt(ast.parse(smt_code), "soundness.py", smt_code.splitlines())
+    lines = {f.line for f in findings_smt}
+    assert 5 in lines   # x /= dt under partial Or
+    assert 8 in lines   # 1.0 / dt after partial And early return
+    assert 23 in lines  # try_swallow_zero
+    assert 33 in lines  # nested_partial_and
+    assert 15 not in lines  # try_early_exit must be clean
+    assert 27 not in lines  # tuple_ok must be clean
+
+    # 2) Directional unit checks + exponent polarity + async def clamp + per-arg C++ setRPY check
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "dir_units.py").write_text(
+        """
+import math
+
+def bad_scales(yaw_deg, offset_mm, offset_cm, pose):
+    a = math.sin(yaw_deg * 180.0 / math.pi)
+    b = math.sin(yaw_deg * 2.0 * math.pi)
+    c = math.sin(yaw_deg * (math.pi / 180.0))
+    pose.position.x = offset_mm * 1000
+    pose.position.y = offset_mm * math.pi
+    pose.position.z = offset_mm * 10 ** 3
+    pose.translation.x = offset_cm * 10 ** 2
+    pose.translation.y = offset_mm * 10 ** -3
+
+async def async_quat_safe(sinp):
+    sinp = max(-1.0, min(1.0, sinp))
+    return math.asin(sinp)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "set_rpy.cpp").write_text(
+        """
+#include <tf2/LinearMath/Quaternion.h>
+void set_angles(double roll_deg, double pitch_deg, double yaw_deg) {
+  tf2::Quaternion q;
+  q.setRPY(roll_deg * M_PI / 180.0, pitch_deg, yaw_deg);
+}
+""",
+        encoding="utf-8",
+    )
+    rep = scan_path(tmp_path)
+    pg4_msgs = [f.message for f in rep.findings if f.rule_id == "PG004"]
+    cpg4_msgs = [f.message for f in rep.findings if f.rule_id == "CPG004"]
+    assert len(pg4_msgs) == 6
+    assert len(cpg4_msgs) == 1 and "pitch_deg" in cpg4_msgs[0]
+    assert not any(f.rule_id == "PG005" for f in rep.findings)
+
+
+
+

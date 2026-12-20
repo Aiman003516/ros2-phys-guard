@@ -53,17 +53,21 @@ runs:
       env:
         GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
+        INPUT_TARGET_PATH: ${{ inputs.target_path }}
+        INPUT_WITH_AI: ${{ inputs.with_ai }}
+        INPUT_POST_PR_COMMENT: ${{ inputs.post_pr_comment }}
+        INPUT_FAIL_ON_BLOCKING: ${{ inputs.fail_on_blocking }}
       run: |
         REPORT_FILE="physguard_report.md"
         echo "report_markdown=$REPORT_FILE" >> "$GITHUB_OUTPUT"
-        ARGS=("${{ inputs.target_path }}" --format markdown --out "$REPORT_FILE")
-        if [ "${{ inputs.with_ai }}" = "true" ]; then
+        ARGS=("$INPUT_TARGET_PATH" --format markdown --out "$REPORT_FILE")
+        if [ "$INPUT_WITH_AI" = "true" ]; then
           ARGS+=(--with-ai)
         fi
-        if [ "${{ inputs.post_pr_comment }}" = "true" ]; then
+        if [ "$INPUT_POST_PR_COMMENT" = "true" ]; then
           ARGS+=(--post-pr-comment)
         fi
-        if [ "${{ inputs.fail_on_blocking }}" = "false" ]; then
+        if [ "$INPUT_FAIL_ON_BLOCKING" = "false" ]; then
           ARGS+=(--no-fail)
         fi
         python -m ros2_phys_guard "${ARGS[@]}"

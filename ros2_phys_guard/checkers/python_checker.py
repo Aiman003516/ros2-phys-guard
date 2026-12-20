@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import difflib
 import math
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -87,21 +88,28 @@ def _num_val(node: ast.AST) -> Optional[float]:
     return None
 
 
-def _expr_contains_conversion(node: ast.AST, func_names: frozenset[str], scale_keywords: Tuple[str, ...]) -> bool:
-    """Check if an AST expression performs unit conversion (e.g., math.radians(x) or x * pi / 180)."""
+_DEG_TO_RAD_EXPR_RE = re.compile(
+    r"(?:\*\s*\(?\s*(?:math\.pi|np\.pi|pi)\s*/\s*180(?:\.0)?\s*\)?|\(?\s*(?:math\.pi|np\.pi|pi)\s*/\s*180(?:\.0)?\s*\)?\s*\*|/\s*180(?:\.0)?\s*\*\s*(?:math\.pi|np\.pi|pi)\b|\*\s*0\.01745|0\.01745\d*\s*\*)"
+)
+_TO_METERS_EXPR_RE = re.compile(
+    r"(?:\*\s*(?:0\.001|0\.01|1e-3|1e-2|1e-03|1e-02|10\s*\*\*\s*\(?-[23]\)?)\b|(?:0\.001|0\.01|1e-3|1e-2|1e-03|1e-02|10\s*\*\*\s*\(?-[23]\)?)\s*\*|/\s*(?:100|1000)(?:\.0)?\b)"
+)
+
+
+def _is_valid_deg_to_rad(node: ast.AST, func_names: frozenset[str]) -> bool:
+    """Check if an AST expression converts degrees -> radians (never accepting `* 180 / pi` or `* 2 * pi`)."""
     for sub in ast.walk(node):
         if isinstance(sub, ast.Call):
-            cname = _call_name(sub).split(".")[-1]
-            if cname in func_names:
+            if _call_name(sub).split(".")[-1] in func_names:
                 return True
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, (int, float)):
-            if any(str(sub.value).startswith(k) for k in scale_keywords):
-                return True
-        if isinstance(sub, ast.Name) and sub.id.lower() == "pi":
-            return True
-        if isinstance(sub, ast.Attribute) and sub.attr.lower() == "pi":
-            return True
-    return False
+    norm_txt = " ".join(ast.unparse(node).split())
+    return bool(_DEG_TO_RAD_EXPR_RE.search(norm_txt))
+
+
+def _is_valid_to_meters(node: ast.AST) -> bool:
+    """Check if an AST expression down-scales mm/cm to meters (`* 0.001`, `/ 1000`, `* 0.01`, `/ 100`)."""
+    norm_txt = " ".join(ast.unparse(node).split())
+    return bool(_TO_METERS_EXPR_RE.search(norm_txt))
 
 
 class _PythonPhysVisitor(ast.NodeVisitor):
@@ -175,9 +183,8 @@ class _PythonPhysVisitor(ast.NodeVisitor):
                     self.xyzw_imports.add("geometry_msgs.Quaternion")
         self.generic_visit(node)
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        # Track normalized/written orientation fields and clamped variables within function scope
-        self._check_partial_orientation_writes(node)
+    def _visit_func_common(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._check_partial_orientation_writes(node)  # type: ignore[arg-type]
         prev_clamped = self._clamped_vars
         prev_quat_ctx = self._in_quat_euler_func
         self._clamped_vars = set()
@@ -196,24 +203,34 @@ class _PythonPhysVisitor(ast.NodeVisitor):
         self._clamped_vars = prev_clamped
         self._in_quat_euler_func = prev_quat_ctx
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_func_common(node)
+
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._check_partial_orientation_writes(node)  # type: ignore[arg-type]
-        self.generic_visit(node)
+        self._visit_func_common(node)
 
     def visit_If(self, node: ast.If) -> None:
-        # Recognize `if abs(sinp) >= 1: ... else: math.asin(sinp)` domain guards
+        # Recognize both `if abs(sinp) >= 1: ... else: asin(sinp)` AND positive `if abs(sinp) < 1: asin(sinp)` guards
         test_src = ast.unparse(node.test).lower()
         guarded_name: Optional[str] = None
-        if any(k in test_src for k in ("abs(", "fabs(", ">= 1", "> 1", "<= -1", "< -1")):
+        is_positive_in_range = False
+        if any(k in test_src for k in ("abs(", "fabs(", ">= 1", "> 1", "<= -1", "< -1", "<= 1", "< 1", ">= -1", "> -1")):
             for sub in ast.walk(node.test):
                 if isinstance(sub, ast.Name) and sub.id.lower() in ("sinp", "cosp", "val", "pitch_sin"):
                     guarded_name = sub.id
                     break
+            if guarded_name and (
+                re.search(r"(?:<|<=)\s*1(?:\.0)?\b", test_src) and not re.search(r"(?:>=|>)\s*1(?:\.0)?\b", test_src)
+            ):
+                is_positive_in_range = True
         self.visit(node.test)
+        prev = set(self._clamped_vars)
+        if guarded_name and is_positive_in_range:
+            self._clamped_vars.add(guarded_name)
         for s in node.body:
             self.visit(s)
-        prev = set(self._clamped_vars)
-        if guarded_name and node.orelse:
+        self._clamped_vars = set(prev)
+        if guarded_name and node.orelse and not is_positive_in_range:
             self._clamped_vars.add(guarded_name)
         for s in node.orelse:
             self.visit(s)
@@ -287,7 +304,7 @@ class _PythonPhysVisitor(ast.NodeVisitor):
 
     def _check_position_units(self, value_node: ast.AST, target_name: str, lineno: int) -> None:
         """Flag _mm/_cm variables assigned directly to ROS position/translation without scaling."""
-        if _expr_contains_conversion(value_node, frozenset(), ("0.001", "1000", "0.01", "100")):
+        if _is_valid_to_meters(value_node):
             return
         for sub in ast.walk(value_node):
             if isinstance(sub, ast.Name):
@@ -304,7 +321,7 @@ class _PythonPhysVisitor(ast.NodeVisitor):
                     return
 
     def _check_angular_units(self, value_node: ast.AST, target_name: str, lineno: int) -> None:
-        if _expr_contains_conversion(value_node, _DEG_TO_RAD_FUNCS, ("0.01745", "180")):
+        if _is_valid_deg_to_rad(value_node, _DEG_TO_RAD_FUNCS):
             return
         for sub in ast.walk(value_node):
             if isinstance(sub, ast.Name):
@@ -459,7 +476,7 @@ class _PythonPhysVisitor(ast.NodeVisitor):
             )
 
     def _check_rad_arg(self, arg: ast.AST, full_name: str, lineno: int) -> None:
-        if _expr_contains_conversion(arg, _DEG_TO_RAD_FUNCS, ("0.01745", "180")):
+        if _is_valid_deg_to_rad(arg, _DEG_TO_RAD_FUNCS):
             return
         for sub in ast.walk(arg):
             if isinstance(sub, ast.Name):

@@ -17,7 +17,9 @@ from ros2_phys_guard.urdf_parser import STANDARD_ROS_FRAMES
 
 _CPP_LANGUAGE = Language(tree_sitter_cpp.language())
 _DEG_VAR_RE = re.compile(r"\b([A-Za-z_]\w*_(?:deg|degrees))\b")
-_CONV_GUARD_RE = re.compile(r"(?:from_degrees|deg2rad|M_PI\s*/\s*180|180(?:\.0)?\s*/\s*M_PI|0\.01745)")
+_CONV_GUARD_RE = re.compile(
+    r"(?:from_degrees|deg2rad|(?:M_PI|std::numbers::pi(?:_v<[^>]+>)?)\s*/\s*180(?:\.0)?|/\s*180(?:\.0)?\s*\*\s*(?:M_PI|std::numbers::pi(?:_v<[^>]+>)?)|0\.01745)"
+)
 _CLAMP_CALL_RE = re.compile(r"\b(?:std::)?(?:clamp|clip|min|max|fmin|fmax)\s*\(")
 
 
@@ -261,20 +263,21 @@ def check_cpp_file(path: Path, urdf: URDFInfo, root: Optional[Path] = None) -> L
                             "Connect target and source links in your URDF/Xacro joint hierarchy.",
                         )
 
-            # CPG004: Full AST argument subtree check (handles nested parens like `std::sin((yaw_deg) * M_PI / 180.0)`)
+            # CPG004: Check EACH argument independently so one converted arg does not mask unconverted peers (e.g. setRPY)
             elif fn_leaf in ("sin", "cos", "tan", "setRPY") and args:
-                full_args = " ".join(args)
-                if not _CONV_GUARD_RE.search(full_args):
-                    deg_match = _DEG_VAR_RE.search(full_args)
-                    if deg_match:
-                        emit(
-                            "CPG004",
-                            Severity.CRITICAL,
-                            Category.UNIT,
-                            ln,
-                            f"Degree variable `{deg_match.group(1)}` passed to radian function `{fn_leaf}(...)` without conversion.",
-                            f"Convert via `angles::from_degrees({deg_match.group(1)})` or `* M_PI / 180.0`.",
-                        )
+                for arg_item in args:
+                    if not _CONV_GUARD_RE.search(arg_item):
+                        deg_match = _DEG_VAR_RE.search(arg_item)
+                        if deg_match:
+                            emit(
+                                "CPG004",
+                                Severity.CRITICAL,
+                                Category.UNIT,
+                                ln,
+                                f"Degree variable `{deg_match.group(1)}` passed to radian function `{fn_leaf}(...)` without conversion.",
+                                f"Convert via `angles::from_degrees({deg_match.group(1)})` or `* M_PI / 180.0`.",
+                            )
+                            break
 
             # CPG005: Unclamped asin/acos in quaternion/euler math (respects std::clamp AND enclosing `if (abs(sinp) >= 1)`)
             elif fn_leaf in ("asin", "acos") and args:
